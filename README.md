@@ -19,6 +19,8 @@ eyes and local advice.
 It is the desktop side of [Dew (Роса)](https://github.com/echeveria/dew), with
 the same rules but no server and no account. Your points stay on your computer.
 
+![Dew open in the Omarchy bar: a map with three points and their frost and rain warnings](preview.png)
+
 ## Install
 
 ```bash
