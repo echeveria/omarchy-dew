@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "stoyan.dew",
+  "name": "Dew",
+  "version": "0.1.0",
+  "author": "Stoyan",
+  "license": "AGPL-3.0-or-later",
+  "description": "Not a weather forecast: a guide for farmers and gardeners that flags weather changes that may matter for crops at points you pick on a map. Above all potato late blight and grape downy mildew, plus heavy rain, storms, frost and heat, with desktop notifications. In English and Bulgarian.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Dew",
+    "description": "A farming and gardening guide: blight and downy mildew alerts, rain, storms, frost and heat for your points, with notifications.",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "language": "System",
+      "notifications": true
+    },
+    "schema": [
+      {
+        "key": "language",
+        "type": "enum",
+        "label": "Language",
+        "options": [
+          "System",
+          "English",
+          "Български"
+        ],
+        "defaultValue": "System",
+        "description": "System speaks Bulgarian when the desktop does and English otherwise."
+      },
+      {
+        "key": "notifications",
+        "type": "boolean",
+        "label": "Notifications",
+        "defaultValue": true,
+        "description": "A desktop notification once for each new warning in the next three days: blight and downy mildew from a watch, the rest from a warning. Each point can also turn its own off."
+      }
+    ]
+  }
+}

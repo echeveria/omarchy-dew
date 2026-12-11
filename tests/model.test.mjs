@@ -1,0 +1,242 @@
+// Run with: node tests/model.test.mjs
+// Loads Model.js the way QML does (a plain script) and checks it.
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import vm from "node:vm"
+import assert from "node:assert/strict"
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..")
+const M = vm.createContext({})
+vm.runInContext(readFileSync(join(root, "Model.js"), "utf8"), M)
+const fixture = readFileSync(join(root, "tests/fixtures/metno-plovdiv.json"), "utf8")
+
+let checks = 0
+const check = (name, fn) => { fn(); checks++; console.log("ok  " + name) }
+const plainCopy = v => JSON.parse(JSON.stringify(v))
+
+const day = (date, over) => Object.assign({
+  date, hoursCovered: 24, hourly: true, tempMin: 5, tempMax: 15, tempMean: 10,
+  rain: 0, rainMax: 0, wetHours: 0, windMax: 3, gustMax: 6, thunder: false, fogHours: 0, symbol: "cloudy"
+}, over || {})
+
+check("Sofia time follows EU summer time", () => {
+  assert.equal(M.sofiaOffset(Date.UTC(2026, 0, 15)), 2)
+  assert.equal(M.sofiaOffset(Date.UTC(2026, 6, 15)), 3)
+  // 2026: summer time from 29 March 01:00 UTC to 25 October 01:00 UTC
+  assert.equal(M.sofiaOffset(Date.UTC(2026, 2, 29, 0, 59)), 2)
+  assert.equal(M.sofiaOffset(Date.UTC(2026, 2, 29, 1, 0)), 3)
+  assert.equal(M.sofiaOffset(Date.UTC(2026, 9, 25, 0, 59)), 3)
+  assert.equal(M.sofiaOffset(Date.UTC(2026, 9, 25, 1, 0)), 2)
+  assert.equal(M.localDate(Date.UTC(2026, 11, 10, 22, 30)), "2026-12-11")
+  assert.equal(M.localHour(Date.UTC(2026, 6, 10, 21, 0)), 0)
+})
+
+check("MET Norway's forecast parses and sums up by day", () => {
+  const steps = M.parseMetNo(fixture)
+  assert.ok(steps.length > 50)
+  assert.ok(steps.every(s => (s.hours === 1 || s.hours === 6) && typeof s.temp === "number"))
+  const days = M.summarize(steps)
+  assert.ok(days.length >= 9)
+  for (const d of days) {
+    assert.match(d.date, /^\d{4}-\d\d-\d\d$/)
+    assert.ok(d.tempMin <= d.tempMean && d.tempMean <= d.tempMax)
+    assert.ok(d.hoursCovered > 0 && d.hoursCovered <= 30)
+  }
+})
+
+check("what is not a forecast is refused", () => {
+  assert.equal(M.parseMetNo(""), null)
+  assert.equal(M.parseMetNo("<html>"), null)
+  assert.equal(M.parseMetNo("{}"), null)
+  assert.equal(M.parseMetNo(JSON.stringify({ properties: { timeseries: [] } })), null)
+  assert.equal(M.parseMetNo("x".repeat(M.MAX_RESPONSE_CHARS + 1)), null)
+})
+
+check("an odd symbol code is dropped", () => {
+  const raw = JSON.stringify({ properties: { timeseries: [{ time: "2026-12-11T12:00:00Z", data: {
+    instant: { details: { air_temperature: 4, relative_humidity: 80, wind_speed: 2 } },
+    next_1_hours: { summary: { symbol_code: "<img src=x>" }, details: { precipitation_amount: 0 } } } }] } })
+  assert.equal(M.parseMetNo(raw)[0].symbol, "")
+})
+
+check("blight: one day is a watch, the second in a row a warning", () => {
+  const wet = { tempMin: 11, wetHours: 7 }
+  const alerts = M.evaluate([day("2026-06-01", wet), day("2026-06-02", wet), day("2026-06-03")], ["potato"])
+    .filter(a => a.kind === "blight")
+  assert.deepEqual(plainCopy(alerts.map(a => [a.date, a.level, a.facts.period])), [["2026-06-01", 1, 0], ["2026-06-02", 2, 1]])
+  // a coarse day stays a watch
+  const coarse = M.evaluate([day("2026-06-01", wet), day("2026-06-02", Object.assign({ hourly: false }, wet))], ["potato"])
+  assert.equal(coarse[1].level, 1)
+})
+
+check("downy mildew only in season and only for vineyards", () => {
+  const wet = { rain: 6, rainMax: 8, tempMean: 14 }
+  const june = M.evaluate([day("2026-06-01", wet), day("2026-06-02", wet)], ["grape"]).filter(a => a.kind === "downy")
+  assert.deepEqual(plainCopy(june.map(a => [a.date, a.level])), [["2026-06-02", 2]])
+  assert.equal(M.evaluate([day("2026-11-01", wet), day("2026-11-02", wet)], ["grape"]).filter(a => a.kind === "downy").length, 0)
+  assert.equal(M.evaluate([day("2026-06-01", wet), day("2026-06-02", wet)], ["potato"]).filter(a => a.kind === "downy").length, 0)
+})
+
+check("rain, storm, frost and heat thresholds", () => {
+  const level = (over, kind) => (M.evaluate([day("2026-07-01", over)], []).find(a => a.kind === kind) || { level: 0 }).level
+  assert.equal(level({ rain: 4.9 }, "rain"), 0)
+  assert.equal(level({ rain: 5 }, "rain"), 1)
+  assert.equal(level({ rain: 20 }, "rain"), 2)
+  assert.equal(level({ gustMax: 15 }, "storm"), 1)
+  assert.equal(level({ gustMax: 20 }, "storm"), 2)
+  assert.equal(level({ thunder: true }, "storm"), 1)
+  assert.equal(level({ thunder: true, rain: 5 }, "storm"), 2)
+  assert.equal(level({ gustMax: null, windMax: 14 }, "storm"), 2)
+  assert.equal(level({ tempMin: 2 }, "frost"), 1)
+  assert.equal(level({ tempMin: 0 }, "frost"), 2)
+  assert.equal(level({ tempMax: 32 }, "heat"), 1)
+  assert.equal(level({ tempMax: 35 }, "heat"), 2)
+})
+
+check("the kinds follow the crops", () => {
+  assert.deepEqual(plainCopy(M.kindsFor([])), ["rain", "storm", "frost", "heat"])
+  assert.deepEqual(plainCopy(M.kindsFor(["tomato", "grape"])), ["blight", "downy", "rain", "storm", "frost", "heat"])
+})
+
+check("a forecast becomes the card's weather", () => {
+  const steps = M.parseMetNo(fixture)
+  const now = steps[0].time + 30 * 60000
+  const w = M.buildWeather(steps, ["potato"], now, now + 1800000)
+  assert.equal(w.today, M.localDate(now))
+  assert.ok(w.days.length <= 9 && w.days[0].date === w.today)
+  assert.ok(w.hours.length > 0 && w.hours.length <= 24)
+  assert.ok(w.top === 0 || w.top === 1 || w.top === 2)
+  assert.equal(typeof w.now.temp, "number")
+})
+
+check("notifications go out once per level, within three days", () => {
+  const w = {
+    today: "2026-12-11",
+    days: [day("2026-12-11"), day("2026-12-12"), day("2026-12-13"), day("2026-12-14")],
+    alerts: [
+      { kind: "frost", date: "2026-12-11", level: 2, facts: {} },
+      { kind: "rain", date: "2026-12-12", level: 1, facts: {} },   // under rain's threshold
+      { kind: "blight", date: "2026-12-12", level: 1, facts: {} }, // disease watches count
+      { kind: "frost", date: "2026-12-14", level: 2, facts: {} }   // too far ahead
+    ]
+  }
+  const first = M.dueAlerts("a1", w, {})
+  assert.deepEqual(plainCopy(first.map(a => a.kind + a.date)), ["frost2026-12-11", "blight2026-12-12"])
+  const sent = {}
+  first.forEach(a => { sent[M.sentKey("a1", a)] = a.level })
+  assert.equal(M.dueAlerts("a1", w, sent).length, 0)
+  // a watch that grows into a warning is sent again
+  const grown = Object.assign({}, w, { alerts: [{ kind: "blight", date: "2026-12-12", level: 2, facts: {} }] })
+  assert.equal(M.dueAlerts("a1", grown, sent).length, 1)
+})
+
+check("the sent record drops past days, gone points and junk", () => {
+  const pruned = M.pruneSent({ "a|frost|2026-12-10": 2, "a|frost|2026-12-11": 2, "b|rain|2026-12-12": 2, "a|heat|2026-12-12": 7, "junk": 1 }, "2026-12-11", ["a"])
+  assert.deepEqual(plainCopy(pruned), { "a|frost|2026-12-11": 2 })
+  assert.deepEqual(plainCopy(M.parseSent("not json")), {})
+})
+
+check("points are validated and bounded", () => {
+  const raw = JSON.stringify({ points: [
+    { id: "a1", name: "  Нивата\n<b>на</b> дядо  ", lat: 42.123456, lon: 24.7, crops: ["potato", "potato", "rice"] },
+    { id: "a1", name: "dup", lat: 1, lon: 1 },
+    { id: "../x", name: "bad id", lat: 1, lon: 1 },
+    { id: "b2", name: "-u critical", lat: 95, lon: 1 },
+    { id: "c3", name: "--app-name x", lat: 41, lon: 23, notify: false },
+    { id: "d4", lat: "42", lon: 23 }
+  ] })
+  const points = M.parsePoints(raw)
+  assert.equal(points.length, 2)
+  assert.equal(points[0].name, "Нивата <b>на</b> дядо")
+  assert.equal(points[0].lat, 42.1235)
+  assert.deepEqual(plainCopy(points[0].crops), ["potato"])
+  assert.equal(points[1].name, "app-name x")
+  assert.equal(points[1].notify, false)
+  assert.equal(M.cleanName("x".repeat(100)).length, M.MAX_NAME)
+  assert.deepEqual(plainCopy(M.parsePoints("{")), [])
+  const many = { points: Array.from({ length: 50 }, (_, i) => ({ id: "p" + i, lat: 42, lon: 24 })) }
+  assert.equal(M.parsePoints(JSON.stringify(many)).length, M.MAX_POINTS)
+  const back = M.parsePoints(M.serializePoints(points))
+  assert.deepEqual(plainCopy(back), plainCopy(points))
+})
+
+check("a nameless point is named by where it is", () => {
+  assert.equal(M.cleanPoint({ id: "x", lat: 42.5, lon: 24.25 }).name, "42.500N 24.250E")
+})
+
+check("ids stay unique", () => {
+  const id = M.newId([], 1000)
+  assert.notEqual(M.newId([{ id }], 1000), id)
+})
+
+check("the forecast address has four decimals and a fixed host", () => {
+  assert.equal(M.forecastUrl({ lat: 42.13541, lon: 24.7 }), "https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=42.1354&lon=24.7000")
+})
+
+check("curl's trailer is split off and Expires bounded", () => {
+  const r = M.splitResponse('{"a":1}\n@@DEW@@200 Thu, 11 Dec 2026 14:00:00 GMT')
+  assert.equal(r.body, '{"a":1}')
+  assert.equal(r.status, 200)
+  assert.equal(r.expires, "Thu, 11 Dec 2026 14:00:00 GMT")
+  assert.equal(M.splitResponse("\n@@DEW@@000 ").status, 0)
+  const now = Date.UTC(2026, 11, 11, 13, 0)
+  assert.equal(M.nextFetch("Thu, 11 Dec 2026 14:00:00 GMT", now), Date.UTC(2026, 11, 11, 14, 0))
+  assert.equal(M.nextFetch("Thu, 11 Dec 2026 13:01:00 GMT", now), now + M.MIN_TTL)
+  assert.equal(M.nextFetch("garbage", now), now + M.FALLBACK_TTL)
+  assert.equal(M.nextFetch("Thu, 31 Dec 2026 13:00:00 GMT", now), now + 3 * 3600000)
+})
+
+check("the point due first is fetched first", () => {
+  const points = [{ id: "a" }, { id: "b" }, { id: "c" }]
+  assert.equal(M.duePoint(points, {}, 100).id, "a")
+  assert.equal(M.duePoint(points, { a: { nextAt: 500 }, b: { retryAt: 50 }, c: { nextAt: 80 } }, 100).id, "b")
+  assert.equal(M.duePoint(points, { a: { nextAt: 500 }, b: { nextAt: 500 }, c: { nextAt: 500 } }, 100), null)
+})
+
+check("map projection round-trips and tiles cover the view", () => {
+  const p = M.project(42.7, 25.3, 8)
+  const back = M.unproject(p.x, p.y, 8)
+  assert.ok(Math.abs(back.lat - 42.7) < 1e-9 && Math.abs(back.lon - 25.3) < 1e-9)
+  const tiles = M.tilesFor(42.7, 25.3, 7, 400, 240)
+  assert.ok(tiles.length >= 4 && tiles.length <= 9)
+  assert.ok(tiles.every(t => /^\d+\/\d+\/\d+$/.test(t.key) && t.px > -256 && t.py > -256))
+  assert.equal(M.tileUrl({ z: 7, x: 72, y: 47 }), "https://tile.openstreetmap.org/7/72/47.png")
+  assert.deepEqual(plainCopy(M.fit([], 400, 240)), { lat: 42.75, lon: 25.3, zoom: 6 })
+  const one = M.fit([{ lat: 42.1, lon: 24.7 }], 400, 240)
+  assert.equal(one.zoom, 11)
+  const spread = M.fit([{ lat: 41.5, lon: 23.2 }, { lat: 43.8, lon: 28.5 }], 400, 240)
+  assert.ok(spread.zoom <= 7)
+})
+
+check("the card speaks Bulgarian or English", () => {
+  assert.equal(M.cardLanguage("", "bg"), "bg")
+  assert.equal(M.cardLanguage("", "de"), "en")
+  assert.equal(M.cardLanguage("en", "bg"), "en")
+  assert.equal(M.languageCode("Български"), "bg")
+  assert.equal(M.languageCode("anything"), "")
+})
+
+check("tooltip text is escaped", () => {
+  assert.equal(M.plain('<img src="x">&'), '&lt;img src="x"&gt;&amp;')
+})
+
+check("every weather symbol and kind has a glyph", () => {
+  for (const s of ["clearsky_day", "clearsky_night", "fair_day", "partlycloudy_night", "cloudy", "fog", "lightrain", "heavyrain",
+    "rainshowers_day", "heavyrainandthunder", "sleet", "snow", ""]) assert.equal([...M.symbolGlyph(s)].length, 1)
+  for (const k of M.KINDS) assert.equal([...M.kindGlyph(k)].length, 1)
+})
+
+check("both catalogs carry the same keys and placeholders", () => {
+  const en = JSON.parse(readFileSync(join(root, "i18n/en.json"), "utf8"))
+  const bg = JSON.parse(readFileSync(join(root, "i18n/bg.json"), "utf8"))
+  assert.deepEqual(Object.keys(bg).sort(), Object.keys(en).sort())
+  for (const key of Object.keys(en)) {
+    const marks = s => (s.match(/%\d/g) || []).sort().join()
+    assert.equal(marks(bg[key]), marks(en[key]), key)
+  }
+  for (const k of M.KINDS) assert.ok(en["kind." + k] && bg["kind." + k])
+  for (const c of M.CROPS) assert.ok(en["crop." + c] && bg["crop." + c])
+})
+
+console.log(`\n${checks} checks passed`)

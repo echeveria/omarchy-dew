@@ -1,0 +1,854 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "Model.js" as Model
+
+// A drop of dew in the bar. Its colour is the worst warning for the next
+// three days over all of the user's points. Clicking it opens a map of the
+// points; a point opens its warnings, the next hours and nine days. The
+// forecast is MET Norway's, read straight from api.met.no, and the warning
+// rules are Dew's. New warnings arrive as desktop notifications.
+BarWidget {
+  id: root
+  moduleName: "stoyan.dew"
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  readonly property string userAgent: "omarchy-dew/0.1 (+https://github.com/echeveria/omarchy-dew)"
+  readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/stoyan.dew"
+  readonly property string languageOverride: Model.languageCode(setting("language", "System"))
+  readonly property string language: Model.cardLanguage(languageOverride, Commons.I18n.language)
+  readonly property bool notificationsOn: setting("notifications", true) !== false
+  readonly property var dateLocale: Qt.locale(language === "bg" ? "bg_BG" : "en_GB")
+  readonly property color textColor: Commons.Color.popups.text
+  readonly property color mutedColor: Util.alpha(Commons.Color.popups.text, 0.6)
+
+  property bool ready: false
+  property var points: []
+  property var sent: ({})
+  // Forecasts by point id, as Model.buildWeather makes them.
+  property var weather: ({})
+  // When each point may be fetched again: { nextAt } or { retryAt }.
+  property var schedule: ({})
+  property var failedIds: ({})
+
+  property bool popupOpen: false
+  // "list", "point" or "add".
+  property string view: "list"
+  property string selectedId: ""
+  property var draft: null
+  property bool confirmRemove: false
+  property bool languageListOpen: false
+
+  readonly property var selected: pointById(selectedId)
+  readonly property var selectedWeather: selected ? (weather[selected.id] || null) : null
+  readonly property int topLevel: {
+    var top = 0
+    for (var i = 0; i < points.length; i++) {
+      var w = weather[points[i].id]
+      if (w && w.top > top) top = w.top
+    }
+    return top
+  }
+  readonly property var pins: points.map(function (p) {
+    var w = weather[p.id]
+    return { id: p.id, lat: p.lat, lon: p.lon, level: w ? w.top : 0, label: w ? Model.temp(w.now.temp) : "…" }
+  })
+
+  // open/close/opened are what `omarchy-shell shell summon|hide|toggle` look for.
+  readonly property bool opened: popupOpen
+  function open() { if (!popupOpen) toggle() }
+  function close() { popupOpen = false; languageListOpen = false; confirmRemove = false }
+
+  function toggle() {
+    if (popupOpen) { close(); return }
+    view = "list"
+    draft = null
+    popupOpen = true
+    var f = Model.fit(points, map.width, map.height)
+    map.centerOn(f.lat, f.lon, f.zoom)
+    pump()
+  }
+
+  function pointById(id) {
+    for (var i = 0; i < points.length; i++) if (points[i].id === id) return points[i]
+    return null
+  }
+
+  function showPoint(id) {
+    var p = pointById(id)
+    if (!p) return
+    selectedId = id
+    view = "point"
+    confirmRemove = false
+    if (failedIds[id]) retry(id)
+  }
+
+  function startAdd(lat, lon) {
+    draft = { lat: lat, lon: lon, crops: [] }
+    view = "add"
+    nameField.text = ""
+    Qt.callLater(function () { nameField.forceActiveFocus() })
+  }
+
+  function toggleDraftCrop(crop) {
+    if (!draft) return
+    var crops = draft.crops.slice()
+    var at = crops.indexOf(crop)
+    if (at === -1) crops.push(crop); else crops.splice(at, 1)
+    draft = { lat: draft.lat, lon: draft.lon, crops: crops }
+  }
+
+  function saveDraft() {
+    if (!draft || points.length >= Model.MAX_POINTS) return
+    var point = Model.cleanPoint({ id: Model.newId(points, Date.now()), name: nameField.text, lat: draft.lat, lon: draft.lon, crops: draft.crops })
+    if (!point) return
+    savePoints(points.concat([point]))
+    draft = null
+    showPoint(point.id)
+    pump()
+  }
+
+  function setNotify(id, on) {
+    savePoints(points.map(function (p) {
+      return p.id === id ? Model.cleanPoint(Object.assign({}, p, { notify: on })) : p
+    }))
+  }
+
+  function removePoint(id) {
+    var left = points.filter(function (p) { return p.id !== id })
+    var w = Object.assign({}, weather); delete w[id]
+    var s = Object.assign({}, schedule); delete s[id]
+    weather = w
+    schedule = s
+    savePoints(left)
+    view = "list"
+    selectedId = ""
+    confirmRemove = false
+  }
+
+  function savePoints(list) {
+    points = list
+    pointsFile.setText(Model.serializePoints(list))
+  }
+
+  function saveSent(record) {
+    sent = record
+    sentFile.setText(JSON.stringify(record) + "\n")
+  }
+
+  // ------------------------------------------------------------ fetching
+
+  function retry(id) {
+    var s = Object.assign({}, schedule); delete s[id]
+    var f = Object.assign({}, failedIds); delete f[id]
+    schedule = s
+    failedIds = f
+    pump()
+  }
+
+  // One forecast at a time, the one due first; MET Norway's Expires header
+  // says when a point is due again.
+  function pump() {
+    if (!ready || fetcher.running) return
+    var point = Model.duePoint(points, schedule, Date.now())
+    if (!point) return
+    fetcher.pointId = point.id
+    fetcher.command = ["curl", "-sS", "--proto", "=https", "--max-time", "20", "--compressed",
+      "--max-filesize", String(Model.MAX_RESPONSE_CHARS), "-A", root.userAgent, "-H", "Accept: application/json",
+      "-w", "\n@@DEW@@%{http_code} %header{expires}", Model.forecastUrl(point)]
+    fetcher.running = true
+  }
+
+  function receive(id, raw) {
+    var point = pointById(id)
+    var now = Date.now()
+    var response = Model.splitResponse(raw)
+    var steps = response.status === 200 ? Model.parseMetNo(response.body) : null
+    var s = Object.assign({}, schedule)
+    if (point && steps) {
+      var built = Model.buildWeather(steps, point.crops, now, Model.nextFetch(response.expires, now))
+      var w = Object.assign({}, weather)
+      w[id] = built
+      weather = w
+      s[id] = { nextAt: built.nextAt }
+      if (failedIds[id]) { var f = Object.assign({}, failedIds); delete f[id]; failedIds = f }
+      notifyDue(point, built)
+    } else if (point) {
+      s[id] = { retryAt: now + Model.RETRY_AFTER }
+      var failed = Object.assign({}, failedIds)
+      failed[id] = true
+      failedIds = failed
+      console.log("stoyan.dew: forecast for " + id + " failed with status " + response.status)
+    }
+    schedule = s
+    Qt.callLater(root.pump)
+  }
+
+  // ------------------------------------------------------------ notifications
+
+  function notifyDue(point, w) {
+    var due = Model.dueAlerts(point.id, w, sent)
+    if (!due.length) return
+    var record = Model.pruneSent(sent, w.today, points.map(function (p) { return p.id }))
+    for (var i = 0; i < due.length; i++) {
+      var a = due[i]
+      record[Model.sentKey(point.id, a)] = a.level
+      if (!notificationsOn || !point.notify) continue
+      Quickshell.execDetached(["omarchy-notification-send", "--app-name", strings.t("title"),
+        "-g", Model.kindGlyph(a.kind), "-u", a.level === 2 ? "critical" : "normal",
+        strings.t("notify.title").arg(point.name).arg(strings.t("kind." + a.kind)).arg(strings.t("level." + a.level)),
+        strings.t("notify.body").arg(dayName(a.date)).arg(alertText(a))])
+    }
+    saveSent(record)
+  }
+
+  // ------------------------------------------------------------ words
+
+  function number(value, decimals) {
+    var text = Number(value).toFixed(decimals || 0)
+    if (text === "-0") text = "0"
+    return language === "bg" ? text.replace(".", ",") : text
+  }
+
+  function dayName(date) {
+    return Model.capitalized(dateLocale.toString(Model.noonOf(date), "dddd, d MMMM"))
+  }
+
+  function shortDay(date, index) {
+    return Model.capitalized(dateLocale.toString(Model.noonOf(date), "ddd d"))
+  }
+
+  function alertText(a) {
+    var f = a.facts
+    switch (a.kind) {
+    case "blight": return strings.t(f.period ? "alert.blight.period" : "alert.blight.day").arg(number(f.wetHours)).arg(number(f.tempMin))
+    case "downy": return strings.t("alert.downy").arg(number(f.rain, 1)).arg(number(f.tempMean, 1))
+    case "rain": return strings.t("alert.rain").arg(number(f.rain, 1))
+    case "storm": return strings.t(f.thunder ? "alert.storm.thunder" : "alert.storm.gust").arg(number(f.gust))
+    case "frost": return strings.t("alert.frost").arg(number(f.tempMin))
+    case "heat": return strings.t("alert.heat").arg(number(f.tempMax))
+    }
+    return ""
+  }
+
+  function levelColor(level) {
+    return level === 2 ? Commons.Color.urgent : level === 1 ? Commons.Color.warning : root.mutedColor
+  }
+
+  function pointSummary(p) {
+    var w = weather[p.id]
+    if (!w) return failedIds[p.id] ? strings.t("error") : strings.t("loading")
+    var heads = Model.headlines(w.alerts, w.days, Model.NOTIFY_DAYS)
+    if (!heads.length) return strings.t("tooltip.quiet")
+    return heads.map(function (a) { return strings.t("kind_level").arg(strings.t("kind." + a.kind)).arg(strings.t("level." + a.level)) }).join(", ")
+  }
+
+  function tooltip() {
+    if (!points.length) return strings.t("tooltip.empty")
+    var lines = [strings.t("title")]
+    for (var i = 0; i < points.length && i < 8; i++) {
+      var w = weather[points[i].id]
+      lines.push(strings.t("tooltip.point").arg(points[i].name).arg((w ? Model.temp(w.now.temp) + " · " : "") + pointSummary(points[i])))
+    }
+    return Model.plain(lines.join("\n"))
+  }
+
+  function chooseLanguage(value) {
+    if (!root.bar || Model.LANGUAGE_SETTINGS.indexOf(value) === -1) return
+    root.bar.run("omarchy bar set " + root.moduleName + " language '" + value + "'")
+  }
+
+  onPointsChanged: pump()
+  onReadyChanged: pump()
+
+  Component.onCompleted: mkdir.running = true
+
+  Strings { id: strings; directory: Qt.resolvedUrl("i18n"); override: root.language }
+
+  Process {
+    id: mkdir
+    command: ["mkdir", "-p", root.stateDir]
+    onExited: { pointsFile.path = root.stateDir + "/points.json"; sentFile.path = root.stateDir + "/sent.json" }
+  }
+
+  FileView {
+    id: pointsFile
+    atomicWrites: true
+    printErrors: false
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: { root.points = Model.parsePoints(text()); root.ready = true }
+    onLoadFailed: { root.points = []; root.ready = true }
+  }
+
+  FileView {
+    id: sentFile
+    atomicWrites: true
+    printErrors: false
+    onLoaded: root.sent = Model.parseSent(text())
+  }
+
+  Process {
+    id: fetcher
+    property string pointId: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.receive(fetcher.pointId, text)
+    }
+  }
+
+  // Looks once a minute for a point whose forecast has expired; nothing runs
+  // without points.
+  Timer {
+    interval: 60000
+    repeat: true
+    running: root.ready && root.points.length > 0
+    onTriggered: root.pump()
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: Model.glyph(Model.GLYPH.app)
+    active: root.topLevel === 2
+    tooltipText: root.popupOpen ? "" : root.tooltip()
+    onPressed: function (mouseButton) { root.toggle() }
+  }
+
+  // A small dot on the drop for a watch; a warning lights the whole icon.
+  Rectangle {
+    visible: root.topLevel === 1
+    width: Style.space(6)
+    height: width
+    radius: width / 2
+    color: Commons.Color.warning
+    anchors.right: button.right
+    anchors.top: button.top
+    anchors.rightMargin: Style.space(4)
+    anchors.topMargin: Style.space(5)
+  }
+
+  component Line: Text {
+    width: parent ? parent.width : implicitWidth
+    textFormat: Text.PlainText
+    wrapMode: Text.Wrap
+    color: root.textColor
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+  }
+
+  component Chip: Rectangle {
+    id: chip
+    property string label: ""
+    property bool lit: false
+    property color tint: Commons.Color.accent
+    signal activated()
+    implicitWidth: chipLabel.implicitWidth + Style.spacing.lg * 2
+    implicitHeight: chipLabel.implicitHeight + Style.spacing.sm * 2
+    width: implicitWidth
+    height: implicitHeight
+    radius: Style.space(6)
+    color: lit ? Util.alpha(tint, 0.22) : chipMouse.containsMouse ? Style.hoverFill : Style.normalFill
+    border.width: lit ? 1 : 0
+    border.color: tint
+    scale: chipMouse.pressed ? 0.96 : 1
+    Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+    Text {
+      id: chipLabel
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: chip.label
+      color: root.textColor
+      font.family: Style.font.family
+      font.pixelSize: Style.font.bodySmall
+    }
+    MouseArea {
+      id: chipMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: chip.activated()
+    }
+  }
+
+  component IconButton: Rectangle {
+    id: iconButton
+    property string glyph: ""
+    signal activated()
+    width: Style.space(26)
+    height: Style.space(26)
+    radius: Style.space(6)
+    color: iconMouse.containsMouse ? Style.hoverFill : "transparent"
+    Text {
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: iconButton.glyph
+      color: root.textColor
+      font.family: Style.font.family
+      font.pixelSize: Style.font.title
+    }
+    MouseArea {
+      id: iconMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: iconButton.activated()
+    }
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(400))
+    contentHeight: popup.fittedContentHeight(column.implicitHeight)
+
+    Flickable {
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: column.implicitHeight
+      clip: contentHeight > height
+      boundsBehavior: Flickable.StopAtBounds
+      interactive: contentHeight > height
+
+      Column {
+        id: column
+        width: parent.width
+        spacing: Style.spacing.lg
+
+        // ---- heading
+        Item {
+          width: parent.width
+          implicitHeight: Math.max(headingText.implicitHeight, Style.space(26))
+          height: implicitHeight
+
+          IconButton {
+            id: backButton
+            visible: root.view !== "list"
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            glyph: Model.glyph(Model.GLYPH.back)
+            rotation: Commons.I18n.rightToLeft ? 180 : 0
+            onActivated: { root.view = "list"; root.draft = null; root.confirmRemove = false }
+          }
+          Text {
+            id: headingGlyph
+            visible: root.view === "list"
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: Model.glyph(Model.GLYPH.app)
+            color: Commons.Color.accent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.title
+          }
+          Text {
+            id: headingText
+            anchors.left: root.view === "list" ? headingGlyph.right : backButton.right
+            anchors.leftMargin: Style.spacing.md
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            text: root.view === "add" ? strings.t("add.title") : root.view === "point" && root.selected ? root.selected.name : strings.t("title")
+            color: root.textColor
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+          }
+        }
+
+        // ---- the map, on the list and while picking a place
+        MapView {
+          id: map
+          visible: root.view !== "point"
+          width: parent.width
+          height: Style.space(240)
+          userAgent: root.userAgent
+          pins: root.view === "add" ? [] : root.pins
+          marker: root.view === "add" ? root.draft : null
+          onTapped: function (lat, lon) {
+            if (root.view === "add") root.draft = { lat: lat, lon: lon, crops: root.draft ? root.draft.crops : [] }
+            else root.startAdd(lat, lon)
+          }
+          onPinTapped: function (id) { root.showPoint(id) }
+        }
+
+        Line {
+          visible: root.view !== "point"
+          text: root.view === "add" ? strings.t("pick.hint") : (root.points.length ? strings.t("map.hint") : strings.t("empty"))
+          color: root.mutedColor
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        // ---- list of points
+        Column {
+          visible: root.view === "list" && root.points.length > 0
+          width: parent.width
+          spacing: Style.spacing.xs
+
+          PanelSectionHeader { text: strings.t("section.points"); foreground: root.textColor }
+
+          Repeater {
+            model: root.view === "list" ? root.points : []
+            Rectangle {
+              id: row
+              required property var modelData
+              readonly property var w: root.weather[modelData.id] || null
+              width: parent.width
+              height: rowContent.implicitHeight + Style.spacing.sm * 2
+              radius: Style.space(6)
+              color: rowMouse.containsMouse ? Style.hoverFill : "transparent"
+
+              Row {
+                id: rowContent
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.spacing.sm
+                anchors.rightMargin: Style.spacing.sm
+                spacing: Style.spacing.md
+
+                Rectangle {
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Style.space(8)
+                  height: width
+                  radius: width / 2
+                  color: root.levelColor(row.w ? row.w.top : 0)
+                }
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: row.w ? Model.symbolGlyph(row.w.now.symbol) : ""
+                  color: root.textColor
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.title
+                }
+                Column {
+                  width: rowContent.width - Style.space(8) - Style.space(70) - Style.spacing.md * 3
+                  anchors.verticalCenter: parent.verticalCenter
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    text: row.modelData.name
+                    color: root.textColor
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                    font.bold: true
+                  }
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    text: root.pointSummary(row.modelData)
+                    color: row.w && row.w.top > 0 ? root.levelColor(row.w.top) : root.mutedColor
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: row.w ? Model.temp(row.w.now.temp) : ""
+                  color: root.textColor
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.subtitle
+                }
+              }
+              MouseArea {
+                id: rowMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  var id = row.modelData.id
+                  root.showPoint(id)
+                }
+              }
+            }
+          }
+        }
+
+        // ---- adding a point
+        Column {
+          visible: root.view === "add"
+          width: parent.width
+          spacing: Style.spacing.md
+
+          Line {
+            text: root.draft ? Model.coordinates(root.draft.lat, root.draft.lon) : ""
+            color: root.mutedColor
+            font.pixelSize: Style.font.bodySmall
+          }
+          TextField {
+            id: nameField
+            width: parent.width
+            placeholderText: strings.t("add.name")
+            maximumLength: Model.MAX_NAME
+            foreground: root.textColor
+            onAccepted: root.saveDraft()
+          }
+          PanelSectionHeader { text: strings.t("section.crops"); foreground: root.textColor }
+          Flow {
+            width: parent.width
+            spacing: Style.spacing.sm
+            Repeater {
+              model: Model.CROPS
+              Chip {
+                required property string modelData
+                label: strings.t("crop." + modelData)
+                lit: root.draft !== null && root.draft.crops.indexOf(modelData) !== -1
+                onActivated: root.toggleDraftCrop(modelData)
+              }
+            }
+          }
+          Line {
+            text: strings.t("add.crops_hint")
+            color: root.mutedColor
+            font.pixelSize: Style.font.bodySmall
+          }
+          Row {
+            spacing: Style.spacing.sm
+            Chip { label: strings.t("add.save"); lit: true; onActivated: root.saveDraft() }
+            Chip { label: strings.t("add.cancel"); onActivated: { root.view = "list"; root.draft = null } }
+          }
+        }
+
+        // ---- one point
+        Column {
+          visible: root.view === "point" && root.selected !== null
+          width: parent.width
+          spacing: Style.spacing.lg
+
+          Line {
+            visible: root.selectedWeather === null
+            text: root.selected && root.failedIds[root.selected.id] ? strings.t("error") : strings.t("loading")
+            color: root.selected && root.failedIds[root.selected.id] ? Commons.Color.urgent : root.mutedColor
+            MouseArea {
+              anchors.fill: parent
+              enabled: root.selected !== null && root.failedIds[root.selected.id] === true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.retry(root.selected.id)
+            }
+          }
+
+          // now
+          Row {
+            visible: root.selectedWeather !== null
+            spacing: Style.spacing.lg
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: root.selectedWeather ? Model.symbolGlyph(root.selectedWeather.now.symbol) : ""
+              color: Commons.Color.accent
+              font.family: Style.font.family
+              font.pixelSize: Style.space(40)
+            }
+            Column {
+              anchors.verticalCenter: parent.verticalCenter
+              Text {
+                textFormat: Text.PlainText
+                text: root.selectedWeather ? Model.temp(root.selectedWeather.now.temp) : ""
+                color: root.textColor
+                font.family: Style.font.family
+                font.pixelSize: Style.space(28)
+                font.bold: true
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: root.selectedWeather ? strings.t("now.line").arg(root.number(root.selectedWeather.now.wind)).arg(root.number(root.selectedWeather.now.rh)) : ""
+                color: root.mutedColor
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+          }
+
+          Line {
+            text: root.selected ? (root.selected.crops.length
+              ? root.selected.crops.map(function (c) { return strings.t("crop." + c) }).join(", ")
+              : strings.t("point.no_crops")) + " · " + Model.coordinates(root.selected.lat, root.selected.lon) : ""
+            color: root.mutedColor
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          // warnings
+          Column {
+            visible: root.selectedWeather !== null
+            width: parent.width
+            spacing: Style.spacing.xs
+            PanelSectionHeader { text: strings.t("section.warnings"); foreground: root.textColor }
+            Line {
+              readonly property var w: root.selectedWeather
+              visible: w !== null && w.alerts.filter(function (a) { return w.days.length && a.date <= w.days[Math.min(w.days.length, Model.NOTIFY_DAYS) - 1].date }).length === 0
+              text: strings.t("warnings.none")
+              color: root.mutedColor
+            }
+            Repeater {
+              model: {
+                var w = root.selectedWeather
+                if (!w || !w.days.length) return []
+                var last = w.days[Math.min(w.days.length, Model.NOTIFY_DAYS) - 1].date
+                return w.alerts.filter(function (a) { return a.date <= last })
+                  .sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : b.level - a.level })
+              }
+              Row {
+                id: alertRow
+                required property var modelData
+                width: parent.width
+                spacing: Style.spacing.md
+                Text {
+                  textFormat: Text.PlainText
+                  text: Model.kindGlyph(alertRow.modelData.kind)
+                  color: root.levelColor(alertRow.modelData.level)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.title
+                }
+                Column {
+                  width: parent.width - Style.space(30)
+                  Line {
+                    text: strings.t("kind_level").arg(strings.t("kind." + alertRow.modelData.kind)).arg(strings.t("level." + alertRow.modelData.level)) + " · " + root.dayName(alertRow.modelData.date)
+                    color: root.levelColor(alertRow.modelData.level)
+                    font.bold: true
+                  }
+                  Line { text: root.alertText(alertRow.modelData); font.pixelSize: Style.font.bodySmall }
+                }
+              }
+            }
+          }
+
+          // next hours
+          Column {
+            visible: root.selectedWeather !== null && root.selectedWeather.hours.length > 0
+            width: parent.width
+            spacing: Style.spacing.xs
+            PanelSectionHeader { text: strings.t("section.hours"); foreground: root.textColor }
+            Flickable {
+              width: parent.width
+              height: hoursRow.implicitHeight
+              contentWidth: hoursRow.implicitWidth
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              Row {
+                id: hoursRow
+                spacing: Style.spacing.md
+                Repeater {
+                  model: root.selectedWeather ? root.selectedWeather.hours : []
+                  Column {
+                    id: hourCell
+                    required property var modelData
+                    spacing: Style.space(2)
+                    width: Style.space(34)
+                    Text { anchors.horizontalCenter: parent.horizontalCenter; textFormat: Text.PlainText; text: root.number(hourCell.modelData.hour); color: root.mutedColor; font.family: Style.font.family; font.pixelSize: Style.font.caption }
+                    Text { anchors.horizontalCenter: parent.horizontalCenter; textFormat: Text.PlainText; text: Model.symbolGlyph(hourCell.modelData.symbol); color: root.textColor; font.family: Style.font.family; font.pixelSize: Style.font.title }
+                    Text { anchors.horizontalCenter: parent.horizontalCenter; textFormat: Text.PlainText; text: Model.temp(hourCell.modelData.temp); color: root.textColor; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
+                    Text { anchors.horizontalCenter: parent.horizontalCenter; textFormat: Text.PlainText; text: hourCell.modelData.rain > 0 ? root.number(hourCell.modelData.rain, 1) : " "; color: Commons.Color.accent; font.family: Style.font.family; font.pixelSize: Style.font.caption }
+                  }
+                }
+              }
+            }
+          }
+
+          // nine days
+          Column {
+            visible: root.selectedWeather !== null
+            width: parent.width
+            spacing: Style.space(2)
+            PanelSectionHeader { text: strings.t("section.days"); foreground: root.textColor }
+            Repeater {
+              model: root.selectedWeather ? root.selectedWeather.days : []
+              Row {
+                id: dayRow
+                required property var modelData
+                width: parent.width
+                spacing: Style.spacing.md
+                readonly property int level: {
+                  var top = 0, list = root.selectedWeather ? root.selectedWeather.alerts : []
+                  for (var i = 0; i < list.length; i++) if (list[i].date === modelData.date && list[i].level > top) top = list[i].level
+                  return top
+                }
+                Rectangle { anchors.verticalCenter: parent.verticalCenter; width: Style.space(6); height: width; radius: width / 2; color: dayRow.level ? root.levelColor(dayRow.level) : "transparent" }
+                Text { width: Style.space(70); anchors.verticalCenter: parent.verticalCenter; textFormat: Text.PlainText; text: root.shortDay(dayRow.modelData.date); color: root.textColor; font.family: Style.font.family; font.pixelSize: Style.font.body }
+                Text { width: Style.space(28); anchors.verticalCenter: parent.verticalCenter; textFormat: Text.PlainText; text: Model.symbolGlyph(dayRow.modelData.symbol); color: root.textColor; font.family: Style.font.family; font.pixelSize: Style.font.title }
+                Text { width: Style.space(80); anchors.verticalCenter: parent.verticalCenter; textFormat: Text.PlainText; text: Model.temp(dayRow.modelData.tempMin) + " / " + Model.temp(dayRow.modelData.tempMax); color: root.textColor; font.family: Style.font.family; font.pixelSize: Style.font.body }
+                Text { anchors.verticalCenter: parent.verticalCenter; textFormat: Text.PlainText; text: dayRow.modelData.rain > 0 ? strings.t("day.rain").arg(root.number(dayRow.modelData.rain, 1)) : ""; color: Commons.Color.accent; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
+              }
+            }
+          }
+
+          Line {
+            visible: root.selectedWeather !== null
+            text: root.selectedWeather ? strings.t("updated").arg(root.dateLocale.toString(new Date(root.selectedWeather.fetchedAt), "HH:mm")) : ""
+            color: root.mutedColor
+            font.pixelSize: Style.font.caption
+          }
+
+          Flow {
+            width: parent.width
+            spacing: Style.spacing.sm
+            Chip {
+              label: Model.glyph(root.selected && root.selected.notify ? Model.GLYPH.bell : Model.GLYPH.bellOff) + "  "
+                + strings.t(root.selected && root.selected.notify ? "point.notify_on" : "point.notify_off")
+              lit: root.selected !== null && root.selected.notify && root.notificationsOn
+              onActivated: if (root.selected) root.setNotify(root.selected.id, !root.selected.notify)
+            }
+            Chip {
+              label: Model.glyph(Model.GLYPH.remove) + "  " + strings.t(root.confirmRemove ? "point.remove_confirm" : "point.remove")
+              lit: root.confirmRemove
+              tint: Commons.Color.urgent
+              onActivated: {
+                if (!root.selected) return
+                if (root.confirmRemove) root.removePoint(root.selected.id)
+                else root.confirmRemove = true
+              }
+            }
+          }
+          Line {
+            visible: !root.notificationsOn
+            text: strings.t("notifications.off")
+            color: root.mutedColor
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        // ---- footer: language
+        Chip {
+          label: strings.t("language.button").arg(root.languageOverride === "" ? strings.t("language.system") : Model.languageChoice(root.languageOverride).name)
+          lit: root.languageListOpen
+          onActivated: root.languageListOpen = !root.languageListOpen
+        }
+        Column {
+          visible: root.languageListOpen
+          width: parent.width
+          Repeater {
+            model: root.languageListOpen ? Model.LANGUAGE_CHOICES : []
+            PopupMenuRow {
+              required property var modelData
+              text: modelData.code === "" ? strings.t("language.system") : modelData.name
+              checked: modelData.code === root.languageOverride
+              onTriggered: {
+                var picked = modelData.setting
+                root.chooseLanguage(picked)
+                root.languageListOpen = false
+              }
+            }
+          }
+        }
+
+        Line {
+          text: strings.t("source")
+          color: root.mutedColor
+          font.pixelSize: Style.font.caption
+        }
+      }
+    }
+  }
+}
