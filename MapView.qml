@@ -94,22 +94,25 @@ Item {
     id: scanner
     // Prune first, so the cache cannot grow without end and the listing
     // below stays small; head bounds what is read even so. The paths go in
-    // as arguments, never into the script.
+    // as arguments, never into the script. Only regular files named like a
+    // tile, ./z/x/y.png in digits, inside the cache are ever touched, and
+    // eviction passes them NUL-delimited, so no name can split into others.
     command: ["sh", "-c",
       'd="$1"; n="$2"; b="$3"; days="$4"\n' +
-      '[ -d "$d" ] || exit 0\n' +
-      'find "$d" -type f -name "*.png" \\( -size 0 -o ! -mtime -"$days" \\) -delete\n' +
-      'find "$d" -type f -name "*.png" -printf "%T@ %s %p\\n" | sort -rn |' +
-      ' awk -v n="$n" -v b="$b" \'{ c++; t += $2 } c > n || t > b { sub(/^[^ ]+ [^ ]+ /, ""); print }\' |' +
-      ' xargs -r -d "\\n" rm -f --\n' +
-      'find "$d" -mindepth 1 -type d -empty -delete\n' +
-      'find "$d" -type f -name "*.png" -size +0 -mtime -"$days" | head -n "$n"\n',
+      '[ -d "$d" ] && [ ! -L "$d" ] && cd -P -- "$d" || exit 0\n' +
+      'tiles() { find . -regextype posix-extended -type f -regex "\\./[0-9]{1,2}/[0-9]{1,6}/[0-9]{1,6}\\.png" "$@"; }\n' +
+      'tiles \\( -size 0 -o ! -mtime -"$days" \\) -delete\n' +
+      'tiles -printf "%T@ %s %p\\0" | sort -z -rn |' +
+      ' awk -v RS="\\0" -v ORS="\\0" -v n="$n" -v b="$b" \'{ c++; t += $2 } c > n || t > b { print $3 }\' |' +
+      ' xargs -0 -r rm -f --\n' +
+      'find . -mindepth 1 -type d -empty -delete\n' +
+      'tiles -size +0 -mtime -"$days" | head -n "$n"\n',
       "sh", root.cacheDir, String(Model.CACHE_MAX_TILES), String(Model.CACHE_MAX_BYTES), String(Model.CACHE_DAYS)]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         var next = ({})
-        var prefix = root.cacheDir + "/"
+        var prefix = "./"
         var lines = String(text || "").split("\n")
         for (var i = 0; i < lines.length && i < Model.CACHE_MAX_TILES; i++) {
           var line = lines[i]
