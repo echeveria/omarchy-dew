@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "Hub.js" as Hub
 
 // A drop of dew in the bar. Its colour is the worst warning for the next
 // three days over all of the user's points. Clicking it opens a map of the
@@ -25,6 +26,11 @@ BarWidget {
   readonly property var dateLocale: Qt.locale(language === "bg" ? "bg_BG" : "en_GB")
   readonly property color textColor: Commons.Color.popups.text
   readonly property color mutedColor: Util.alpha(Commons.Color.popups.text, 0.6)
+
+  // The copy of the widget that leads (see Hub.js): only it touches the
+  // files, the network and notifications; the others show its data.
+  property var leader: null
+  readonly property bool leading: leader === root
 
   property bool ready: false
   property var points: []
@@ -119,20 +125,27 @@ BarWidget {
   }
 
   function removePoint(id) {
+    forgetPoint(id)
+    view = "list"
+    selectedId = ""
+    confirmRemove = false
+  }
+
+  // Every change to shared state goes through the leader.
+  function savePoints(list) {
+    if (!leading) { if (leader) leader.savePoints(list); return }
+    points = list
+    pointsFile.setText(Model.serializePoints(list))
+  }
+
+  function forgetPoint(id) {
+    if (!leading) { if (leader) leader.forgetPoint(id); return }
     var left = points.filter(function (p) { return p.id !== id })
     var w = Object.assign({}, weather); delete w[id]
     var s = Object.assign({}, schedule); delete s[id]
     weather = w
     schedule = s
     savePoints(left)
-    view = "list"
-    selectedId = ""
-    confirmRemove = false
-  }
-
-  function savePoints(list) {
-    points = list
-    pointsFile.setText(Model.serializePoints(list))
   }
 
   function saveSent(record) {
@@ -143,6 +156,7 @@ BarWidget {
   // ------------------------------------------------------------ fetching
 
   function retry(id) {
+    if (!leading) { if (leader) leader.retry(id); return }
     var s = Object.assign({}, schedule); delete s[id]
     var f = Object.assign({}, failedIds); delete f[id]
     schedule = s
@@ -153,6 +167,7 @@ BarWidget {
   // One forecast at a time, the one due first; MET Norway's Expires header
   // says when a point is due again.
   function pump() {
+    if (!leading) { if (leader) leader.pump(); return }
     if (!ready || fetcher.running) return
     var point = Model.duePoint(points, schedule, Date.now())
     if (!point) return
@@ -194,16 +209,27 @@ BarWidget {
     var due = Model.dueAlerts(point.id, w, sent)
     if (!due.length) return
     var record = Model.pruneSent(sent, w.today, points.map(function (p) { return p.id }))
-    for (var i = 0; i < due.length; i++) {
-      var a = due[i]
-      record[Model.sentKey(point.id, a)] = a.level
-      if (!notificationsOn || !point.notify) continue
+    for (var i = 0; i < due.length; i++) record[Model.sentKey(point.id, due[i])] = due[i].level
+    saveSent(record)
+    if (!notificationsOn || !point.notify) return
+    // A few on their own, the rest in one, so one forecast starts at most
+    // MAX_NOTIFY_BATCH + 1 notification processes.
+    var plan = Model.notifyPlan(due.length)
+    for (var j = 0; j < plan.each; j++) {
+      var a = due[j]
       Quickshell.execDetached(["omarchy-notification-send", "--app-name", strings.t("title"),
         "-g", Model.kindGlyph(a.kind), "-u", a.level === 2 ? "critical" : "normal",
         strings.t("notify.title").arg(point.name).arg(strings.t("kind." + a.kind)).arg(strings.t("level." + a.level)),
         strings.t("notify.body").arg(dayName(a.date)).arg(alertText(a))])
     }
-    saveSent(record)
+    if (plan.more > 0) {
+      var worst = 1
+      for (var k = plan.each; k < due.length; k++) if (due[k].level === 2) worst = 2
+      Quickshell.execDetached(["omarchy-notification-send", "--app-name", strings.t("title"),
+        "-g", Model.glyph(Model.GLYPH.app), "-u", worst === 2 ? "critical" : "normal",
+        strings.t("notify.more.title").arg(point.name).arg(number(plan.more)),
+        strings.t("notify.more.body")])
+    }
   }
 
   // ------------------------------------------------------------ words
@@ -265,31 +291,104 @@ BarWidget {
   onPointsChanged: pump()
   onReadyChanged: pump()
 
-  Component.onCompleted: mkdir.running = true
+  // Taking the lead starts from nothing and reads the files; following binds
+  // to the leader's data and lets go of the files.
+  function follow(next) {
+    if (next === leader) return
+    leader = next
+    if (leading) {
+      points = []
+      weather = ({})
+      schedule = ({})
+      failedIds = ({})
+      sent = ({})
+      ready = false
+      mkdir.running = true
+    } else {
+      pointsFile.path = ""
+      sentFile.path = ""
+      fetcher.running = false
+      points = Qt.binding(function () { return root.leader ? root.leader.points : [] })
+      weather = Qt.binding(function () { return root.leader ? root.leader.weather : ({}) })
+      failedIds = Qt.binding(function () { return root.leader ? root.leader.failedIds : ({}) })
+      ready = Qt.binding(function () { return root.leader ? root.leader.ready : false })
+    }
+  }
+
+  function readPoints() {
+    if (!leading) return
+    if (pointsReader.running) { pointsReader.again = true; return }
+    pointsReader.running = true
+  }
+
+  function takePoints(raw) {
+    if (!leading) return
+    if (Model.withinStateLimit(raw)) points = Model.parsePoints(raw)
+    else { points = []; console.log("stoyan.dew: points.json is over " + Model.MAX_STATE_BYTES + " bytes; not read") }
+    ready = true
+  }
+
+  function takeSent(raw) {
+    if (!leading) return
+    if (Model.withinStateLimit(raw)) sent = Model.parseSent(raw)
+    else console.log("stoyan.dew: sent.json is over " + Model.MAX_STATE_BYTES + " bytes; not read")
+  }
+
+  Component.onCompleted: Hub.join(root)
+  Component.onDestruction: Hub.leave(root)
 
   Strings { id: strings; directory: Qt.resolvedUrl("i18n"); override: root.language }
 
   Process {
     id: mkdir
     command: ["mkdir", "-p", root.stateDir]
-    onExited: { pointsFile.path = root.stateDir + "/points.json"; sentFile.path = root.stateDir + "/sent.json" }
+    onExited: {
+      if (!root.leading) return
+      pointsFile.path = root.stateDir + "/points.json"
+      sentFile.path = root.stateDir + "/sent.json"
+      // sent.json first, so nothing is notified again before it is known.
+      sentReader.running = true
+    }
   }
 
+  // The FileViews only write (atomically) and watch; they never read, since
+  // FileView would take a file whole. Reading goes through head, capped.
   FileView {
     id: pointsFile
     atomicWrites: true
     printErrors: false
+    preload: false
+    blockAllReads: true
     watchChanges: true
-    onFileChanged: reload()
-    onLoaded: { root.points = Model.parsePoints(text()); root.ready = true }
-    onLoadFailed: { root.points = []; root.ready = true }
+    onFileChanged: root.readPoints()
   }
 
   FileView {
     id: sentFile
     atomicWrites: true
     printErrors: false
-    onLoaded: root.sent = Model.parseSent(text())
+    preload: false
+    blockAllReads: true
+  }
+
+  Process {
+    id: pointsReader
+    property bool again: false
+    command: ["head", "-c", String(Model.MAX_STATE_BYTES + 1), "--", root.stateDir + "/points.json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.takePoints(text)
+    }
+    onExited: if (again) { again = false; root.readPoints() }
+  }
+
+  Process {
+    id: sentReader
+    command: ["head", "-c", String(Model.MAX_STATE_BYTES + 1), "--", root.stateDir + "/sent.json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: { root.takeSent(text); root.readPoints() }
+    }
   }
 
   Process {
@@ -306,7 +405,7 @@ BarWidget {
   Timer {
     interval: 60000
     repeat: true
-    running: root.ready && root.points.length > 0
+    running: root.leading && root.ready && root.points.length > 0
     onTriggered: root.pump()
   }
 

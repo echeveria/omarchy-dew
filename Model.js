@@ -14,6 +14,11 @@ var NOTIFY_DAYS = 3
 var FALLBACK_TTL = 30 * 60 * 1000
 var MIN_TTL = 10 * 60 * 1000
 var RETRY_AFTER = 10 * 60 * 1000
+// points.json and sent.json are read through head with this cap, so a huge
+// file is refused before the shell buffers or parses it.
+var MAX_STATE_BYTES = 64 * 1024
+// At most this many notifications for one forecast; more are summed up in one.
+var MAX_NOTIFY_BATCH = 3
 var MARKER = "\n@@DEW@@"
 
 var KINDS = ["blight", "downy", "rain", "storm", "frost", "heat"]
@@ -387,6 +392,29 @@ function pruneSent(sent, today, pointIds) {
     if (parts.length === 3 && parts[2] >= today && pointIds.indexOf(parts[0]) !== -1 && (level === 1 || level === 2)) out[k] = level
   })
   return out
+}
+
+// Bytes the text takes in UTF-8. Bytes that did not decode came back as
+// U+FFFD, which takes three, so a cut-off file never counts as smaller.
+function utf8Length(text) {
+  var s = String(text || ""), n = 0
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i)
+    if (c < 0x80) n += 1
+    else if (c < 0x800) n += 2
+    else if (c >= 0xD800 && c < 0xDC00 && i + 1 < s.length) { n += 4; i++ }
+    else n += 3
+  }
+  return n
+}
+
+function withinStateLimit(text) { return utf8Length(text) <= MAX_STATE_BYTES }
+
+// Which of the due alerts get a notification of their own, and how many are
+// summed up in one more: a summary only ever stands for two or more.
+function notifyPlan(count) {
+  if (count <= MAX_NOTIFY_BATCH + 1) return { each: count, more: 0 }
+  return { each: MAX_NOTIFY_BATCH, more: count - MAX_NOTIFY_BATCH }
 }
 
 function parseSent(raw) {

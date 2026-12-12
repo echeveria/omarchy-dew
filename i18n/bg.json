@@ -53,6 +53,8 @@
   "day.rain": "%1 мм",
   "notify.title": "%1: %2 (%3)",
   "notify.body": "%1. %2",
+  "notify.more.title": "%1: още %2 предупреждения",
+  "notify.more.body": "Отвори Роса, за да ги видиш всички.",
   "notifications.off": "Известията са изключени в настройките",
   "source": "Прогноза: MET Norway (CC BY 4.0) · Карта: © сътрудниците на OpenStreetMap",
   "language.system": "Като на работния плот",

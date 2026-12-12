@@ -84,6 +84,9 @@ omarchy bar set stoyan.dew notifications false --json
 - **What is stored.**
   - Your points are in `~/.local/state/stoyan.dew/points.json`.
   - The record of which warnings were already notified is in `sent.json` beside it.
+  - Both are read with a 64 KB cap; a larger file is ignored.
+- **Several screens.** Each screen's bar shows the drop, but only one copy fetches, notifies and writes the files.
+- **Notifications.** At most three for one forecast; any more come as one summary.
   - Nothing else is stored, and nothing is sent anywhere else.
 
 ## Dependencies

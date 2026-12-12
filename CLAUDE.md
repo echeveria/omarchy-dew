@@ -5,6 +5,7 @@ An Omarchy shell plugin (`stoyan.dew`). It puts a drop in the bar that opens a m
 ## Files
 
 - `BarWidget.qml`: the widget, the card (list, point, add views), fetching, notifications and storage.
+- `Hub.js`: a `.pragma library` shared by the copies of the widget on each screen's bar. The first copy leads: only it reads and writes the files, fetches and notifies; the others bind to its data and route changes to it.
 - `MapView.qml`: the slippy map. It fetches OSM tiles into `~/.cache/stoyan.dew/tiles` with one `curl --parallel` per batch, then re-scans the cache with `find`.
 - `Model.js`: pure functions:
   - the MET Norway parser, the day summary in Sofia time, and Dew's warning rules;
@@ -51,6 +52,10 @@ The monitor is 3840x2160 at scale 1.25, so logical coordinates are 3072x1728.
 - **` ` written through a tool call arrives as the raw character** and breaks a regex. Use `String.fromCharCode` or `String.fromCodePoint`. Glyphs live in `Model.GLYPH` as code points for this reason.
 
 ## Rules this plugin keeps
+
+- **One leader.** Every change to shared state goes through `leader` (see `Hub.js`); a follower never touches files, network or notifications.
+- **Bounded reads.** State files are read through `head -c` (`Model.MAX_STATE_BYTES`); the `FileView`s only write atomically and watch, with `blockAllReads`.
+- **Bounded processes.** One forecast sends at most `MAX_NOTIFY_BATCH` notifications plus one summary.
 
 - **Text.** Every `Text` is `Text.PlainText`. The tooltip text goes through `Model.plain`.
 - **Network.**

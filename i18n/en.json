@@ -53,6 +53,8 @@
   "day.rain": "%1 mm",
   "notify.title": "%1: %2 (%3)",
   "notify.body": "%1. %2",
+  "notify.more.title": "%1: %2 more warnings",
+  "notify.more.body": "Open Dew to see them all.",
   "notifications.off": "Notifications are off in the settings",
   "source": "Forecast: MET Norway (CC BY 4.0) · Map: © OpenStreetMap contributors",
   "language.system": "Same as the desktop",

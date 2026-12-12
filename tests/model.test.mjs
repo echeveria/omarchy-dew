@@ -227,6 +227,25 @@ check("every weather symbol and kind has a glyph", () => {
   for (const k of M.KINDS) assert.equal([...M.kindGlyph(k)].length, 1)
 })
 
+check("state files are measured in UTF-8 bytes and capped", () => {
+  assert.equal(M.utf8Length("a"), 1)
+  assert.equal(M.utf8Length("я"), 2)
+  assert.equal(M.utf8Length("€"), 3)
+  assert.equal(M.utf8Length("\u{1F4A7}"), 4)
+  assert.equal(M.utf8Length("\uFFFD"), 3)
+  assert.equal(M.withinStateLimit("x".repeat(M.MAX_STATE_BYTES)), true)
+  assert.equal(M.withinStateLimit("x".repeat(M.MAX_STATE_BYTES + 1)), false)
+  assert.equal(M.withinStateLimit("я".repeat(M.MAX_STATE_BYTES / 2 + 1)), false)
+})
+
+check("notifications come a few at a time and the rest in one", () => {
+  const n = M.MAX_NOTIFY_BATCH
+  assert.deepEqual(plainCopy(M.notifyPlan(0)), { each: 0, more: 0 })
+  assert.deepEqual(plainCopy(M.notifyPlan(n + 1)), { each: n + 1, more: 0 })
+  assert.deepEqual(plainCopy(M.notifyPlan(n + 2)), { each: n, more: 2 })
+  assert.deepEqual(plainCopy(M.notifyPlan(360)), { each: n, more: 360 - n })
+})
+
 check("both catalogs carry the same keys and placeholders", () => {
   const en = JSON.parse(readFileSync(join(root, "i18n/en.json"), "utf8"))
   const bg = JSON.parse(readFileSync(join(root, "i18n/bg.json"), "utf8"))
