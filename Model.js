@@ -468,6 +468,11 @@ var TILE = 256
 var MIN_ZOOM = 5
 var MAX_ZOOM = 16
 var MAX_TILES_PER_FETCH = 40
+// The tile cache is pruned before every scan: tiles older than CACHE_DAYS
+// go, then the oldest until at most CACHE_MAX_TILES and CACHE_MAX_BYTES stay.
+var CACHE_DAYS = 30
+var CACHE_MAX_TILES = 3000
+var CACHE_MAX_BYTES = 100 * 1024 * 1024
 
 function clampZoom(z) { return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(z))) }
 

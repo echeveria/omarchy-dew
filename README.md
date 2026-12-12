@@ -77,6 +77,7 @@ omarchy bar set stoyan.dew notifications false --json
 - **Map.** The tiles are [OpenStreetMap](https://www.openstreetmap.org/copyright)'s.
   - Tiles are fetched only while the map is shown.
   - They are kept in `~/.cache/stoyan.dew/tiles`, so a place is fetched once.
+  - The cache is pruned: tiles older than 30 days go, then the oldest until at most 3000 tiles and 100 MB stay.
 - **Requests.** Both go through `curl`:
   - with `--proto =https`, a timeout and a size cap;
   - with a User-Agent that names this plugin, as both services ask.

@@ -7,7 +7,7 @@ import "Model.js" as Model
 
 // A small slippy map of OpenStreetMap's tiles with the points on it. Tiles
 // are fetched with curl under a name of our own, as OSM's tile policy asks,
-// kept in ~/.cache/stoyan.dew/tiles and shown from there. Drag to move,
+// kept in ~/.cache/stoyan.dew/tiles (pruned to a bounded size) and shown from there. Drag to move,
 // scroll or the buttons to zoom; a click that is not a drag reports where.
 Item {
   id: root
@@ -92,14 +92,26 @@ Item {
 
   Process {
     id: scanner
-    command: ["find", root.cacheDir, "-name", "*.png", "-size", "+0", "-mtime", "-30"]
+    // Prune first, so the cache cannot grow without end and the listing
+    // below stays small; head bounds what is read even so. The paths go in
+    // as arguments, never into the script.
+    command: ["sh", "-c",
+      'd="$1"; n="$2"; b="$3"; days="$4"\n' +
+      '[ -d "$d" ] || exit 0\n' +
+      'find "$d" -type f -name "*.png" \\( -size 0 -o ! -mtime -"$days" \\) -delete\n' +
+      'find "$d" -type f -name "*.png" -printf "%T@ %s %p\\n" | sort -rn |' +
+      ' awk -v n="$n" -v b="$b" \'{ c++; t += $2 } c > n || t > b { sub(/^[^ ]+ [^ ]+ /, ""); print }\' |' +
+      ' xargs -r -d "\\n" rm -f --\n' +
+      'find "$d" -mindepth 1 -type d -empty -delete\n' +
+      'find "$d" -type f -name "*.png" -size +0 -mtime -"$days" | head -n "$n"\n',
+      "sh", root.cacheDir, String(Model.CACHE_MAX_TILES), String(Model.CACHE_MAX_BYTES), String(Model.CACHE_DAYS)]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         var next = ({})
         var prefix = root.cacheDir + "/"
         var lines = String(text || "").split("\n")
-        for (var i = 0; i < lines.length && i < 20000; i++) {
+        for (var i = 0; i < lines.length && i < Model.CACHE_MAX_TILES; i++) {
           var line = lines[i]
           if (line.indexOf(prefix) !== 0) continue
           var key = line.slice(prefix.length, -4)
