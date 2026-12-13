@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "stoyan.dew",
   "name": "Dew",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "Stoyan",
   "license": "AGPL-3.0-or-later",
-  "description": "Not a weather forecast: a guide for farmers and gardeners that flags weather changes that may matter for crops at points you pick on a map. Above all potato late blight and grape downy mildew, plus heavy rain, storms, frost and heat, windows for spraying and bee flight for an apiary, with desktop notifications. In English and Bulgarian.",
+  "description": "Not a weather forecast: a guide for farmers and gardeners that flags weather changes that may matter for crops at points you pick on a map. Potato late blight and grape downy mildew; powdery mildew, grey mould and winter cold for a vineyard; scab, fire blight and codling moth for an orchard; time to water; heavy rain, storms, frost and heat; spraying windows and bee flight, with desktop notifications. In English and Bulgarian.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Dew",
-    "description": "A farming and gardening guide: blight and downy mildew alerts, rain, storms, frost and heat, spraying windows and bee flight for your points, with notifications.",
+    "description": "A farming and gardening guide: blight, mildew, scab, codling moth, watering, rain, storms, frost and heat, spraying windows and bee flight for your points, with notifications.",
     "category": "Info",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -40,7 +40,7 @@
         "type": "boolean",
         "label": "Notifications",
         "defaultValue": true,
-        "description": "A desktop notification once for each new warning in the next three days: blight and downy mildew from a watch, the rest from a warning. Each point can also turn its own off."
+        "description": "A desktop notification once for each new warning in the next three days: crop diseases and codling moth from a watch, the rest from a warning. Each point can also turn its own off."
       }
     ]
   }

@@ -64,7 +64,7 @@ The monitor is 3840x2160 at scale 1.25, so logical coordinates are 3072x1728.
 
 - **Text.** Every `Text` is `Text.PlainText`. The tooltip text goes through `Model.plain`.
 - **Network.**
-  - Only `api.met.no` and `tile.openstreetmap.org`, through `curl` as an argv array, with `--proto =https`, a timeout, `--max-filesize` and our own User-Agent.
+  - Only `api.met.no`, `tile.openstreetmap.org`, and for the season `archive-api.open-meteo.com` and `api.open-meteo.com`, through `curl` as an argv array, with `--proto =https`, a timeout, `--max-filesize` and our own User-Agent.
   - Forecasts follow the `Expires` header (`Model.nextFetch` keeps it between 10 minutes and 3 hours) and are fetched one at a time.
 - **Notifications.**
   - They go through `omarchy-notification-send` as argv.

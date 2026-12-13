@@ -40,6 +40,13 @@ BarWidget {
   // When each point may be fetched again: { nextAt } or { retryAt }.
   property var schedule: ({})
   property var failedIds: ({})
+  // The last forecast's steps and next fetch by point id, to build again
+  // when a season arrives.
+  property var stepsById: ({})
+  // The season so far by point id (Model.mergeSeason), only for points that
+  // grow something it is needed for, and when each may be tried again.
+  property var seasons: ({})
+  property var seasonRetry: ({})
 
   property bool popupOpen: false
   // "list", "point" or "add".
@@ -145,6 +152,8 @@ BarWidget {
     var s = Object.assign({}, schedule); delete s[id]
     weather = w
     schedule = s
+    var st = Object.assign({}, stepsById); delete st[id]; stepsById = st
+    var se = Object.assign({}, seasons); delete se[id]; seasons = se
     savePoints(left)
   }
 
@@ -185,7 +194,11 @@ BarWidget {
     var steps = response.status === 200 ? Model.parseMetNo(response.body) : null
     var s = Object.assign({}, schedule)
     if (point && steps) {
-      var built = Model.buildWeather(steps, point.crops, now, Model.nextFetch(response.expires, now), { lat: point.lat, lon: point.lon })
+      var nextAt = Model.nextFetch(response.expires, now)
+      var kept = Object.assign({}, stepsById)
+      kept[id] = { steps: steps, nextAt: nextAt }
+      stepsById = kept
+      var built = Model.buildWeather(steps, point.crops, now, nextAt, { lat: point.lat, lon: point.lon }, seasons[id] || null)
       var w = Object.assign({}, weather)
       w[id] = built
       weather = w
@@ -201,6 +214,52 @@ BarWidget {
     }
     schedule = s
     Qt.callLater(root.pump)
+    Qt.callLater(root.pumpSeason)
+  }
+
+  // The season so far from Open-Meteo, for one point at a time, every
+  // Model.SEASON_EVERY: the archive and the recent days in one curl run.
+  function pumpSeason() {
+    if (!leading) { if (leader) leader.pumpSeason(); return }
+    if (!ready || seasonFetcher.running || fetcher.running) return
+    var now = Date.now()
+    var point = Model.dueSeason(points, seasons, seasonRetry, now)
+    if (!point) return
+    var urls = Model.seasonUrls(point, now)
+    var command = ["curl", "-sS", "--proto", "=https", "--max-time", "20", "--compressed",
+      "--max-filesize", String(Model.MAX_SEASON_CHARS), "-A", root.userAgent, "-H", "Accept: application/json",
+      "-w", "\n@@DEW@@%{http_code}\n"]
+    seasonFetcher.pointId = point.id
+    seasonFetcher.count = urls.length
+    seasonFetcher.command = command.concat(urls)
+    seasonFetcher.running = true
+  }
+
+  function receiveSeason(id, raw, count) {
+    var point = pointById(id)
+    var now = Date.now()
+    var lists = Model.splitSeason(raw, count)
+    if (!point) return
+    if (!lists) {
+      var r = Object.assign({}, seasonRetry)
+      r[id] = now + Model.RETRY_AFTER
+      seasonRetry = r
+      console.log("stoyan.dew: season for " + id + " failed")
+      return
+    }
+    var se = Object.assign({}, seasons)
+    se[id] = Model.mergeSeason(lists, now)
+    seasons = se
+    // build the forecast again with the season, if there is one
+    var kept = stepsById[id]
+    if (kept) {
+      var built = Model.buildWeather(kept.steps, point.crops, now, kept.nextAt, { lat: point.lat, lon: point.lon }, se[id])
+      var w = Object.assign({}, weather)
+      w[id] = built
+      weather = w
+      notifyDue(point, built)
+    }
+    Qt.callLater(root.pumpSeason)
   }
 
   // ------------------------------------------------------------ notifications
@@ -236,6 +295,16 @@ BarWidget {
 
   // ------------------------------------------------------------ words
 
+  // Where codling moth stands, in a sentence or two (Model.codlingStatus).
+  function codlingText(c) {
+    if (c.phase === "after") return strings.t("season.codling.after." + c.generations)
+    if (c.phase === "before") return strings.t("season.codling.before").arg(number(c.sum))
+    if (!c.next) return strings.t("season.codling.all_done")
+    var progress = strings.t("season.codling.progress").arg(number(c.sum)).arg(number(c.next.sum)).arg(strings.t("season.codling.next." + c.next.stage))
+    if (c.inDays === null) return progress
+    return progress + " " + (c.inDays === 0 ? strings.t("season.codling.today") : strings.t("season.codling.in_days").arg(number(c.inDays)))
+  }
+
   function number(value, decimals) {
     var text = Number(value).toFixed(decimals || 0)
     if (text === "-0") text = "0"
@@ -257,7 +326,14 @@ BarWidget {
     case "downy": return strings.t("alert.downy").arg(number(f.rain, 1)).arg(number(f.tempMean, 1))
     case "rain": return strings.t("alert.rain").arg(number(f.rain, 1))
     case "storm": return strings.t(f.thunder ? "alert.storm.thunder" : "alert.storm.gust").arg(number(f.gust))
-    case "frost": return strings.t("alert.frost").arg(number(f.tempMin))
+    case "frost": return strings.t(f.ground ? "alert.frost.ground" : "alert.frost").arg(number(f.tempMin))
+    case "codling": return strings.t("alert.codling." + f.stage).arg(number(f.sum))
+    case "irrigation": return strings.t("alert.irrigation").arg(number(f.deficit)).arg(number(f.coming, 1))
+    case "wintercold": return strings.t("alert.wintercold").arg(number(f.tempMin))
+    case "scab": return strings.t("alert.scab").arg(number(f.hours)).arg(number(f.temp, 1)).arg(number(f.needed))
+    case "powdery": return strings.t("alert.powdery").arg(number(f.days))
+    case "botrytis": return strings.t("alert.botrytis").arg(number(f.hours)).arg(number(f.temp, 1))
+    case "fireblight": return strings.t("alert.fireblight").arg(number(f.tempMean, 1)).arg(number(f.heat))
     case "heat": return strings.t("alert.heat").arg(number(f.tempMax))
     case "bees": return f.exact
       ? strings.t("alert.bees.exact").arg(number(f.still)).arg(number(f.hours)).arg(number(f.from)).arg(number(f.to))
@@ -397,6 +473,16 @@ BarWidget {
   }
 
   Process {
+    id: seasonFetcher
+    property string pointId: ""
+    property int count: 0
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.receiveSeason(seasonFetcher.pointId, text, seasonFetcher.count)
+    }
+  }
+
+  Process {
     id: fetcher
     property string pointId: ""
     stdout: StdioCollector {
@@ -411,7 +497,7 @@ BarWidget {
     interval: 60000
     repeat: true
     running: root.leading && root.ready && root.points.length > 0
-    onTriggered: root.pump()
+    onTriggered: { root.pump(); root.pumpSeason() }
   }
 
   WidgetButton {
@@ -819,7 +905,8 @@ BarWidget {
                 Column {
                   width: parent.width - Style.space(30)
                   Line {
-                    text: strings.t("kind_level").arg(strings.t("kind." + alertRow.modelData.kind)).arg(strings.t("level." + alertRow.modelData.level)) + " · " + root.dayName(alertRow.modelData.date)
+                    text: strings.t("kind_level").arg(strings.t("kind." + alertRow.modelData.kind)).arg(strings.t("level." + alertRow.modelData.level))
+                      + (Model.ROUGH.indexOf(alertRow.modelData.kind) !== -1 ? " · " + strings.t("rough") : "") + " · " + root.dayName(alertRow.modelData.date)
                     color: root.levelColor(alertRow.modelData.level)
                     font.bold: true
                   }
@@ -899,6 +986,32 @@ BarWidget {
               }
             }
             Line { text: strings.t("spray.hint"); color: root.mutedColor; font.pixelSize: Style.font.caption }
+          }
+
+          // the season so far: codling moth for an orchard, water balance
+          Column {
+            id: seasonColumn
+            readonly property var season: root.selectedWeather ? root.selectedWeather.season : null
+            readonly property var crops: root.selected ? root.selected.crops : []
+            readonly property bool moth: season !== null && season.codling !== null && crops.indexOf("orchard") !== -1
+            readonly property bool water: season !== null && season.waterBalance !== null && Model.kindsFor(crops).indexOf("irrigation") !== -1
+            visible: moth || water
+            width: parent.width
+            spacing: Style.space(2)
+            PanelSectionHeader { text: strings.t("section.season"); foreground: root.textColor }
+            Line {
+              visible: seasonColumn.moth
+              text: Model.glyph(Model.GLYPH.bug) + "  " + strings.t("season.codling") + ": " + (seasonColumn.moth ? root.codlingText(seasonColumn.season.codling) : "")
+              color: root.textColor
+              font.pixelSize: Style.font.bodySmall
+            }
+            Line {
+              visible: seasonColumn.water
+              text: Model.glyph(Model.GLYPH.waterAlert) + "  " + strings.t("season.balance").arg(seasonColumn.water ? root.number(seasonColumn.season.waterBalance, 1) : "")
+              color: root.textColor
+              font.pixelSize: Style.font.bodySmall
+            }
+            Line { text: strings.t("season.note"); color: root.mutedColor; font.pixelSize: Style.font.caption }
           }
 
           // next hours

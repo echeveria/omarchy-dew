@@ -96,7 +96,7 @@ check("rain, storm, frost and heat thresholds", () => {
 
 check("the kinds follow the crops", () => {
   assert.deepEqual(plainCopy(M.kindsFor([])), ["rain", "storm", "frost", "heat"])
-  assert.deepEqual(plainCopy(M.kindsFor(["tomato", "grape"])), ["blight", "downy", "rain", "storm", "frost", "heat"])
+  assert.deepEqual(plainCopy(M.kindsFor(["tomato", "grape"])), ["blight", "downy", "powdery", "botrytis", "wintercold", "irrigation", "rain", "storm", "frost", "heat"])
 })
 
 check("a forecast becomes the card's weather", () => {
@@ -316,6 +316,80 @@ check("the real forecast gives windows only for days hour by hour", () => {
   const days = M.summarize(M.parseMetNo(fixture), PLOVDIV)
   assert.ok(days.some(d => d.sprayKnown))
   assert.ok(days.filter(d => !d.sprayKnown).every(d => d.spray === null && d.sprayNoBees === null))
+})
+
+check("frost under a clear, calm night sky from 4 °C", () => {
+  const clear = hourly("2026-04-10", h => (h < 7 ? 3 : 12), () => ({ wind: 1, cloud: 10 }))
+  const frost = M.evaluate(M.summarize(clear, PLOVDIV), []).filter(a => a.kind === "frost")
+  assert.equal(frost.length, 1)
+  assert.equal(frost[0].facts.ground, 1)
+  const cloudy = hourly("2026-04-10", h => (h < 7 ? 3 : 12), () => ({ wind: 1, cloud: 90 }))
+  assert.equal(M.evaluate(M.summarize(cloudy, PLOVDIV), []).filter(a => a.kind === "frost").length, 0)
+})
+
+check("winter cold, scab, powdery mildew, grey mould and fire blight", () => {
+  const kinds = (steps, crops, kind) => plainCopy(M.evaluate(M.summarize(steps, PLOVDIV), crops).filter(a => a.kind === kind))
+  assert.ok(kinds(hourly("2026-01-10", () => -19), ["grape"], "wintercold").some(a => a.level === 2))
+  assert.equal(M.millsHours(10), 11)
+  assert.equal(kinds(hourly("2026-04-10", () => 10, h => ({ rh: h >= 6 && h < 18 ? 95 : 60 })), ["orchard"], "scab")[0].facts.hours, 12)
+  const warm = d => hourly(d, h => (h >= 9 && h < 19 ? 26 : 17))
+  assert.deepEqual(kinds([].concat(warm("2026-06-10"), warm("2026-06-11"), warm("2026-06-12")), ["grape"], "powdery").map(a => a.level), [1, 2])
+  assert.equal(kinds(hourly("2026-06-10", () => 18, h => ({ rh: h < 20 ? 95 : 60 })), ["grape"], "botrytis")[0].facts.hours, 20)
+  const hot = (d, rain) => hourly(d, h => (h >= 10 && h < 18 ? 27 : 14), () => ({ rain: rain / 24 }))
+  const blight = kinds([].concat(hot("2026-04-20", 0), hot("2026-04-21", 0), hot("2026-04-22", 3)), ["orchard"], "fireblight")
+  assert.deepEqual(blight.map(a => [a.date, a.level]), [["2026-04-22", 2]])
+  assert.ok(M.ROUGH.indexOf("fireblight") !== -1)
+})
+
+// days from `start` on, each made by `make`
+const pastDays = (start, count, make) => Array.from({ length: count }, (_, i) => {
+  const date = new Date(Date.parse(start + "T12:00:00Z") + i * 86400000).toISOString().slice(0, 10)
+  return Object.assign({ date }, make(date))
+})
+
+check("the season: addresses, curl's output, and merging", () => {
+  const now = Date.parse("2026-07-15T09:00:00Z")
+  const urls = M.seasonUrls({ lat: 42.15, lon: 24.75 }, now)
+  assert.equal(urls.length, 2)
+  assert.ok(urls[0].startsWith("https://archive-api.open-meteo.com/v1/archive?latitude=42.1500&longitude=24.7500&"))
+  assert.ok(urls[0].includes("start_date=2026-01-01&end_date=2026-07-08"))
+  assert.ok(urls[1].startsWith("https://api.open-meteo.com/v1/forecast?"))
+  assert.equal(M.seasonUrls({ lat: 42.15, lon: 24.75 }, Date.parse("2026-01-03T09:00:00Z")).length, 1)
+  const body = dates => JSON.stringify({ daily: { time: dates, temperature_2m_max: dates.map(() => 20), temperature_2m_min: dates.map(() => 10),
+    precipitation_sum: dates.map(() => 0), et0_fao_evapotranspiration: dates.map(() => 4) } })
+  const raw = body(["2026-07-01", "2026-07-02"]) + "\n@@DEW@@200\n" + body(["2026-07-02", "2026-07-15", "2026-07-16"]) + "\n@@DEW@@200\n"
+  const lists = M.splitSeason(raw, 2)
+  assert.equal(lists.length, 2)
+  const season = M.mergeSeason(lists, now)
+  assert.deepEqual(plainCopy(season.past.map(d => d.date)), ["2026-07-01", "2026-07-02"])
+  assert.deepEqual(plainCopy(season.et0Ahead), { "2026-07-15": 4, "2026-07-16": 4 })
+  // a failed transfer, or junk, gives nothing
+  assert.equal(M.splitSeason(body(["2026-07-01"]) + "\n@@DEW@@500\n" + body([]) + "\n@@DEW@@200\n", 2), null)
+  assert.equal(M.splitSeason("<html>\n@@DEW@@200\n", 1), null)
+  assert.equal(M.parseOpenMeteo("x".repeat(M.MAX_SEASON_CHARS + 1)), null)
+  // due: never fetched, then after half a day
+  assert.equal(M.dueSeason([{ id: "b", crops: ["grape"] }], {}, {}, now), null)
+  const pts = [{ id: "a", crops: ["orchard"] }]
+  assert.equal(M.dueSeason(pts, {}, {}, now).id, "a")
+  assert.equal(M.dueSeason(pts, { a: { fetchedAt: now } }, {}, now + 3600000), null)
+  assert.equal(M.dueSeason(pts, {}, { a: now + 60000 }, now), null)
+})
+
+check("codling moth and time to water, as in Dew", () => {
+  const cool = pastDays("2026-01-01", 100, () => ({ tempMin: 0, tempMax: 10, rain: 0, et0: 1 }))
+  const warm = pastDays("2026-04-11", 18, () => ({ tempMin: 10, tempMax: 20, rain: 0, et0: 3 }))
+  const season = { past: cool.concat(warm), et0Ahead: {} }
+  const days = [day("2026-04-29", { tempMin: 15, tempMax: 25 })]
+  const codling = plainCopy(M.evaluate(days, ["orchard"], season).filter(a => a.kind === "codling"))
+  assert.deepEqual(codling.map(a => [a.date, a.level, a.facts.stage]), [["2026-04-29", 1, 0]])
+  assert.deepEqual(plainCopy(M.codlingStatus(season, "2026-04-29", [])), { phase: "season", sum: 90, generations: 0, next: { stage: "flight", sum: 100 }, inDays: 2 })
+  const dry = { past: pastDays("2026-07-01", 7, () => ({ tempMin: 20, tempMax: 33, rain: 1, et0: 7 })), et0Ahead: {} }
+  assert.equal(M.waterBalance(dry, "2026-07-08"), -49)
+  const water = plainCopy(M.evaluate([day("2026-07-08")], ["vegetables"], dry).filter(a => a.kind === "irrigation"))
+  assert.deepEqual(water.map(a => [a.level, a.facts.deficit]), [[2, 49]])
+  assert.equal(M.evaluate([day("2026-07-08", { rain: 12 })], ["vegetables"], dry).some(a => a.kind === "irrigation"), false)
+  // no season, nothing
+  assert.equal(M.evaluate([day("2026-07-08")], ["vegetables", "orchard"]).some(a => a.kind === "irrigation" || a.kind === "codling"), false)
 })
 
 console.log(`\n${checks} checks passed`)

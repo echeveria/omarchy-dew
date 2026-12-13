@@ -21,10 +21,16 @@ var MAX_STATE_BYTES = 64 * 1024
 var MAX_NOTIFY_BATCH = 3
 var MARKER = "\n@@DEW@@"
 
-var KINDS = ["blight", "downy", "rain", "storm", "frost", "heat", "bees"]
+var KINDS = ["blight", "downy", "powdery", "botrytis", "wintercold", "scab", "fireblight", "codling", "irrigation", "rain", "storm", "frost", "heat", "bees"]
 var CROPS = ["potato", "tomato", "grape", "orchard", "vegetables", "field", "apiary"]
 // Crops a kind matters for; a kind not listed matters to everyone.
-var KIND_CROPS = { blight: ["potato", "tomato"], downy: ["grape"], bees: ["apiary"] }
+var KIND_CROPS = {
+  blight: ["potato", "tomato"], downy: ["grape"], powdery: ["grape"], botrytis: ["grape"], wintercold: ["grape"],
+  scab: ["orchard"], fireblight: ["orchard"], codling: ["orchard"],
+  irrigation: ["potato", "tomato", "vegetables", "orchard", "field"], bees: ["apiary"]
+}
+// Kinds whose rule is a rough guide: the card says that their accuracy is low.
+var ROUGH = ["fireblight", "codling", "irrigation"]
 // Kinds that tell of a chance, not a danger: they are not warnings, do not
 // light the drop and are kept apart from the warnings (weather.news).
 var GOOD_NEWS = ["bees"]
@@ -32,7 +38,7 @@ var GOOD_NEWS = ["bees"]
 // (spraying takes planning), a little rain does not. As in Dew. Spraying
 // windows are shown on the card but not notified: here there is no
 // per-kind choice, and one a day for every point would be too many.
-var NOTIFY_FROM = { blight: 1, downy: 1, rain: 2, storm: 2, frost: 2, heat: 2, bees: 1 }
+var NOTIFY_FROM = { blight: 1, downy: 1, powdery: 1, botrytis: 1, scab: 1, fireblight: 1, codling: 1, irrigation: 2, wintercold: 2, rain: 2, storm: 2, frost: 2, heat: 2, bees: 1 }
 
 var LANGUAGE_CHOICES = [
   { setting: "System", code: "", name: "" },
@@ -68,6 +74,12 @@ var GLYPH = {
   sprout: 0xF0E66,
   grapes: 0xF1044,
   bee: 0xF0FA1,        // md-bee
+  mushroom: 0xF07DF,   // md-mushroom
+  leaf: 0xF032A,       // md-leaf
+  snowAlert: 0xF0F29,  // md-snowflake_alert
+  fireAlert: 0xF15D7,  // md-fire_alert
+  bug: 0xF00E4,        // md-bug
+  waterAlert: 0xF1502, // md-water_alert
   spray: 0xF0665,      // md-spray
   marker: 0xF034E,
   markerPlus: 0xF0651,
@@ -98,7 +110,9 @@ function symbolGlyph(symbol) {
   return glyph(GLYPH.thermometer)
 }
 
-var KIND_GLYPH = { blight: GLYPH.sprout, downy: GLYPH.grapes, rain: GLYPH.pouring, storm: GLYPH.lightning, frost: GLYPH.snowflake, heat: GLYPH.fire, bees: GLYPH.bee }
+var KIND_GLYPH = { blight: GLYPH.sprout, downy: GLYPH.grapes, rain: GLYPH.pouring, storm: GLYPH.lightning, frost: GLYPH.snowflake, heat: GLYPH.fire, bees: GLYPH.bee,
+  powdery: GLYPH.grapes, botrytis: GLYPH.mushroom, wintercold: GLYPH.snowAlert, scab: GLYPH.leaf, fireblight: GLYPH.fireAlert,
+  codling: GLYPH.bug, irrigation: GLYPH.waterAlert }
 function kindGlyph(kind) { return glyph(KIND_GLYPH[kind] || GLYPH.thermometer) }
 
 // ---------------------------------------------------------------- time
@@ -198,6 +212,7 @@ function parseMetNo(raw) {
       rain: num(details.precipitation_amount) || 0,
       rainMax: num(details.precipitation_amount_max),
       thunder: num(details.probability_of_thunder),
+      cloud: num(now.cloud_area_fraction),
       symbol: /^[a-z_]{1,40}$/.test(symbol) ? symbol : ""
     })
   }
@@ -218,8 +233,10 @@ function summarize(steps, place) {
     if (!byDay[date]) { byDay[date] = []; order.push(date) }
     byDay[date].push(steps[i])
   }
+  var wetSpells = wetPeriods(hourList)
   return order.map(function (date) {
     var list = byDay[date]
+    var hourly = dayHours(hourList.filter(function (h) { return h.date === date }))
     var hours = 0, weighted = 0, rain = 0, rainMax = 0, wet = 0, fog = 0
     var tmin = Infinity, tmax = -Infinity, wmax = -Infinity, gmax = null, thunder = false, allHourly = true
     var middle = list[0]
@@ -254,7 +271,9 @@ function summarize(steps, place) {
       beeTo: bees[date] ? bees[date].to : null,
       sprayKnown: sprayAny.known[date] === true,
       spray: sprayAny.best[date] || null,
-      sprayNoBees: sprayBees.best[date] || null
+      sprayNoBees: sprayBees.best[date] || null,
+      clearCalmMin: hourly.clearCalmMin, warmRun: hourly.warmRun, hot: hourly.hot, degreeHours: hourly.degreeHours,
+      wetPeriods: wetSpells[date] || []
     }
   })
 }
@@ -277,10 +296,56 @@ function hoursOf(steps, place) {
         temp: joined ? step.temp + (next.temp - step.temp) * (k / step.hours) : step.temp,
         rh: step.rh, wind: step.wind, gust: step.gust,
         rain: step.rain / step.hours,
-        thunder: step.symbol.indexOf("thunder") !== -1 || (step.thunder || 0) >= 30
+        thunder: step.symbol.indexOf("thunder") !== -1 || (step.thunder || 0) >= 30,
+        cloud: step.cloud === undefined ? null : step.cloud
       })
     }
   }
+  return out
+}
+
+// A clear, calm night: little cloud and wind let the ground freeze while the
+// air at 2 m is a few degrees above. As in Dew.
+var CLEAR_CALM = { cloudMax: 30, windMax: 2 }
+
+// What the hour-by-hour rules need from one day's hours.
+function dayHours(hourList) {
+  var clearCalmMin = null, run = 0, warmRun = 0, degreeHours = 0, hot = false
+  for (var i = 0; i < hourList.length; i++) {
+    var h = hourList[i]
+    if (h.sun < 0 && h.cloud !== null && h.cloud <= CLEAR_CALM.cloudMax && h.wind <= CLEAR_CALM.windMax)
+      clearCalmMin = clearCalmMin === null ? h.temp : Math.min(clearCalmMin, h.temp)
+    run = h.temp >= 21 && h.temp <= 30 ? run + 1 : 0
+    warmRun = Math.max(warmRun, run)
+    degreeHours += Math.max(0, h.temp - 18.3)
+    if (h.temp >= 35) hot = true
+  }
+  return { clearCalmMin: clearCalmMin, warmRun: warmRun, hot: hot, degreeHours: Math.round(degreeHours) }
+}
+
+// Wet spells (rain, or humidity at WET_RH or more; one dry hour does not end
+// one), by the Sofia day each ends on: { hours, temp, exact }.
+function wetPeriods(hourList) {
+  var out = {}, current = null, dry = 0
+  function close() {
+    if (!current) return
+    var list = out[current.end] || (out[current.end] = [])
+    list.push({ hours: current.hours, temp: Math.round(current.tempSum / current.hours * 10) / 10, exact: current.exact })
+    current = null
+  }
+  for (var i = 0; i < hourList.length; i++) {
+    var h = hourList[i]
+    if (h.rain > 0 || h.rh >= WET_RH) {
+      if (!current) current = { hours: 0, tempSum: 0, exact: true, end: h.date }
+      current.hours += 1 + dry
+      current.tempSum += h.temp * (1 + dry)
+      current.exact = current.exact && h.exact
+      current.end = h.date
+      dry = 0
+    } else if (current && dry === 0) dry = 1
+    else { close(); dry = 0 }
+  }
+  close()
   return out
 }
 
@@ -412,17 +477,112 @@ var RULES = {
       return level ? { kind: "storm", level: level, facts: { gust: Math.round(gust), thunder: day.thunder ? 1 : 0 } } : null
     })
   },
+  // Air at 2 m; under a clear, calm night sky 4 °C is a watch and 2 °C a warning.
   frost: function (days) {
     return perDay(days, function (day) {
-      var level = day.tempMin <= 0 ? 2 : day.tempMin <= 2 ? 1 : 0
-      return level ? { kind: "frost", level: level, facts: { tempMin: day.tempMin } } : null
+      var air = day.tempMin <= 0 ? 2 : day.tempMin <= 2 ? 1 : 0
+      var clear = day.clearCalmMin
+      var ground = clear === null || clear === undefined ? 0 : clear <= 2 ? 2 : clear <= 4 ? 1 : 0
+      var level = Math.max(air, ground)
+      return level ? { kind: "frost", level: level, facts: { tempMin: day.tempMin, ground: ground > air ? 1 : 0 } } : null
     })
+  },
+  // Winter cold that kills the dormant buds of vines.
+  wintercold: function (days) {
+    return perDay(days, function (day) {
+      var level = day.tempMin <= -18 ? 2 : day.tempMin <= -15 ? 1 : 0
+      return level ? { kind: "wintercold", level: level, facts: { tempMin: day.tempMin } } : null
+    })
+  },
+  // Apple and pear scab, March to July, after Mills' table.
+  scab: function (days) {
+    var out = []
+    for (var i = 0; i < days.length; i++) {
+      var day = days[i], month = Number(day.date.slice(5, 7))
+      if (month < 3 || month > 7) continue
+      var best = null
+      var spells = day.wetPeriods || []
+      for (var j = 0; j < spells.length; j++) {
+        var spell = spells[j], needed = millsHours(spell.temp)
+        if (needed === null || spell.hours < needed) continue
+        var level = spell.hours >= needed * 1.5 && spell.exact ? 2 : 1
+        if (!best || level > best.level) best = { kind: "scab", date: day.date, level: level, facts: { hours: spell.hours, temp: spell.temp, needed: Math.round(needed) } }
+      }
+      if (best) out.push(best)
+    }
+    return out
+  },
+  // Grape powdery mildew, April to September, after the Gubler-Thomas index.
+  powdery: function (days) {
+    var out = [], run = 0
+    for (var i = 0; i < days.length; i++) {
+      var day = days[i], month = Number(day.date.slice(5, 7))
+      if (month < 4 || month > 9 || day.hoursCovered < FULL_DAY) { run = 0; continue }
+      run = day.warmRun >= 6 && !day.hot ? run + 1 : 0
+      if (run >= 2) out.push({ kind: "powdery", date: day.date, level: run >= 3 && day.hourly ? 2 : 1, facts: { days: run } })
+    }
+    return out
+  },
+  // Grey mould on grapes, May to October: a long, mild wet spell.
+  botrytis: function (days) {
+    var out = []
+    for (var i = 0; i < days.length; i++) {
+      var day = days[i], month = Number(day.date.slice(5, 7))
+      if (month < 5 || month > 10) continue
+      var spell = null
+      ;(day.wetPeriods || []).forEach(function (w) { if (w.temp >= 15 && w.temp <= 25 && w.hours >= 15 && (!spell || w.hours > spell.hours)) spell = w })
+      if (spell) out.push({ kind: "botrytis", date: day.date, level: spell.hours >= 24 && spell.exact ? 2 : 1, facts: { hours: spell.hours, temp: spell.temp } })
+    }
+    return out
+  },
+  // Fire blight, a simplified Maryblyt for April and May, taken as bloom. Rough.
+  fireblight: function (days) {
+    var out = []
+    for (var i = 0; i < days.length; i++) {
+      var day = days[i], month = Number(day.date.slice(5, 7))
+      if (month < 4 || month > 5 || day.hoursCovered < FULL_DAY) continue
+      var heat = 0
+      for (var j = Math.max(0, i - 2); j <= i; j++) heat += days[j].degreeHours || 0
+      if (!(day.rain >= 0.25 || day.wetHours >= 2) || day.tempMean < 15.6) continue
+      var level = heat >= 110 ? 2 : heat >= 55 ? 1 : 0
+      if (level) out.push({ kind: "fireblight", date: day.date, level: level, facts: { tempMean: round1(day.tempMean), heat: heat } })
+    }
+    return out
   },
   heat: function (days) {
     return perDay(days, function (day) {
       var level = day.tempMax >= 35 ? 2 : day.tempMax >= 32 ? 1 : 0
       return level ? { kind: "heat", level: level, facts: { tempMax: day.tempMax } } : null
     })
+  },
+  // Codling moth: the day the degree-days since 1 January reach a stage.
+  // Only when the year is known from 1 March. Rough.
+  codling: function (days, season) {
+    if (!season || !days.length || !coversYear(season, days[0].date)) return []
+    var out = [], sum = degreeDaysBefore(season, days[0].date)
+    for (var i = 0; i < days.length; i++) {
+      var before = sum
+      sum += degreeDays(days[i].tempMin, days[i].tempMax)
+      for (var j = 0; j < CODLING_STAGES.length; j++) {
+        var stage = CODLING_STAGES[j]
+        if (before < stage.sum && sum >= stage.sum) out.push({ kind: "codling", date: days[i].date, level: stage.level, facts: { sum: Math.round(sum), stage: j } })
+      }
+    }
+    return out
+  },
+  // Time to water, April to September, for today only. Rough.
+  irrigation: function (days, season) {
+    var today = days[0]
+    if (!season || !today) return []
+    var month = Number(today.date.slice(5, 7))
+    if (month < 4 || month > 9) return []
+    var balance = waterBalance(season, today.date)
+    if (balance === null) return []
+    var coming = 0
+    for (var i = 0; i < Math.min(3, days.length); i++) if (days[i].rain >= EFFECTIVE_RAIN) coming += days[i].rain
+    if (coming >= 10) return []
+    var level = balance <= -40 ? 2 : balance <= -25 ? 1 : 0
+    return level ? [{ kind: "irrigation", date: today.date, level: level, facts: { deficit: Math.round(-balance), coming: round1(coming) } }] : []
   },
   // A day bees fly again after at least two whole days they could not.
   bees: function (days) {
@@ -437,6 +597,20 @@ var RULES = {
     }
     return out
   }
+}
+
+// The hours leaves must stay wet for a light apple scab infection, by the
+// mean temperature: Mills' table as revised by MacHardy and Gadoury.
+var MILLS = [[1, 41], [2, 35], [3, 30], [4, 28], [5, 21], [6, 18], [7, 15], [8, 13], [9, 12], [10, 11],
+  [11, 9], [12, 8], [13, 7], [16, 7], [17, 6], [24, 6], [25, 8], [26, 11]]
+
+function millsHours(temp) {
+  if (temp < MILLS[0][0] || temp > MILLS[MILLS.length - 1][0]) return null
+  for (var i = 1; i < MILLS.length; i++) {
+    var a = MILLS[i - 1], b = MILLS[i]
+    if (temp <= b[0]) return a[1] + (b[1] - a[1]) * (temp - a[0]) / (b[0] - a[0])
+  }
+  return null
 }
 
 function perDay(days, rule) {
@@ -456,9 +630,9 @@ function kindsFor(crops) {
   })
 }
 
-function evaluate(days, crops) {
+function evaluate(days, crops, season) {
   var out = []
-  kindsFor(crops).forEach(function (kind) { out = out.concat(RULES[kind](days)) })
+  kindsFor(crops).forEach(function (kind) { out = out.concat(RULES[kind](days, season)) })
   return out
 }
 
@@ -488,14 +662,14 @@ function isGoodNews(alert) { return GOOD_NEWS.indexOf(alert.kind) !== -1 }
 
 // A fetched forecast, ready for the card: days from today on, the warnings,
 // the good news (bees), the hours ahead, and the weather now.
-function buildWeather(steps, crops, now, nextAt, place) {
+function buildWeather(steps, crops, now, nextAt, place, season) {
   var today = localDate(now)
   var days = summarize(steps, place).filter(function (d) { return d.date >= today })
   var current = steps[0]
   for (var i = 0; i < steps.length; i++) if (steps[i].time <= now) current = steps[i]
   var hours = steps.filter(function (s) { return s.hours === 1 && s.time >= now - 3600000 }).slice(0, 24)
     .map(function (s) { return { time: s.time, hour: localHour(s.time), temp: s.temp, rain: s.rain, symbol: s.symbol } })
-  var all = evaluate(days, crops).filter(function (a) { return a.date >= today })
+  var all = evaluate(days, crops, season).filter(function (a) { return a.date >= today })
   var alerts = all.filter(function (a) { return !isGoodNews(a) })
   return {
     fetchedAt: now,
@@ -506,8 +680,173 @@ function buildWeather(steps, crops, now, nextAt, place) {
     hours: hours,
     alerts: alerts,
     news: all.filter(isGoodNews),
+    season: season ? seasonSummary(season, today, days.filter(function (d) { return d.hoursCovered >= FULL_DAY })) : null,
     top: topLevel(alerts, days, NOTIFY_DAYS)
   }
+}
+
+// ---------------------------------------------------------------- the season so far
+
+// Open-Meteo gives the season since 1 January (daily temperatures, rain and
+// evapotranspiration) for codling moth and watering. CC BY 4.0, no key. The
+// archive lags about five days, so the last two weeks and the days ahead
+// come from its forecast API. Fetched every SEASON_EVERY per point, kept in
+// memory only. As in Dew (core/src/history.ts).
+var SEASON_EVERY = 12 * 3600000
+var MAX_SEASON_CHARS = 1000000
+var MAX_SEASON_DAYS = 400
+var SEASON_DAILY = "temperature_2m_max,temperature_2m_min,precipitation_sum,et0_fao_evapotranspiration"
+
+function seasonPlace(point) {
+  return "latitude=" + point.lat.toFixed(4) + "&longitude=" + point.lon.toFixed(4) + "&daily=" + SEASON_DAILY + "&timezone=Europe%2FSofia"
+}
+
+// The addresses to fetch for a point: the archive from 1 January to a week
+// ago (left out in the first week of the year), then the recent days.
+function seasonUrls(point, now) {
+  var today = localDate(now), yearStart = today.slice(0, 4) + "-01-01", weekAgo = localDate(now - 7 * 86400000)
+  var urls = []
+  if (weekAgo >= yearStart) urls.push("https://archive-api.open-meteo.com/v1/archive?" + seasonPlace(point) + "&start_date=" + yearStart + "&end_date=" + weekAgo)
+  urls.push("https://api.open-meteo.com/v1/forecast?" + seasonPlace(point) + "&past_days=14&forecast_days=4")
+  return urls
+}
+
+// Open-Meteo's daily block as days; days without temperatures are skipped.
+function parseOpenMeteo(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_SEASON_CHARS) return null
+  var json
+  try { json = JSON.parse(raw) } catch (e) { return null }
+  var daily = obj(obj(json).daily)
+  var time = Array.isArray(daily.time) ? daily.time : null
+  if (!time) return null
+  var list = function (v) { return Array.isArray(v) ? v : [] }
+  var max = list(daily.temperature_2m_max), min = list(daily.temperature_2m_min)
+  var rain = list(daily.precipitation_sum), et0 = list(daily.et0_fao_evapotranspiration)
+  var out = []
+  for (var i = 0; i < time.length && out.length < MAX_SEASON_DAYS; i++) {
+    var date = time[i], tmin = num(min[i]), tmax = num(max[i])
+    if (typeof date !== "string" || !/^\d{4}-\d\d-\d\d$/.test(date) || tmin === null || tmax === null) continue
+    out.push({ date: date, tempMin: tmin, tempMax: tmax, rain: num(rain[i]) || 0, et0: num(et0[i]) })
+  }
+  return out
+}
+
+// What curl printed for the season's addresses, each body followed by the
+// MARKER and its status: the days by address, or null when any failed.
+function splitSeason(raw, count) {
+  var parts = String(raw || "").split(MARKER)
+  if (parts.length < count + 1) return null
+  var out = []
+  for (var i = 0; i < count; i++) {
+    var body = i === 0 ? parts[0] : parts[i].slice(parts[i].indexOf("\n") + 1)
+    var status = Number(parts[i + 1].trim().split(/\s/)[0]) || 0
+    if (status !== 200) return null
+    var days = parseOpenMeteo(body)
+    if (!days) return null
+    out.push(days)
+  }
+  return out
+}
+
+// The season from the fetched lists: days before today, oldest first (the
+// recent list wins), and the evapotranspiration ahead by date.
+function mergeSeason(lists, now) {
+  var today = localDate(now), byDate = {}, ahead = {}
+  lists.forEach(function (days) {
+    days.forEach(function (d) {
+      if (d.date < today) byDate[d.date] = d
+      else if (d.et0 !== null) ahead[d.date] = d.et0
+    })
+  })
+  var past = Object.keys(byDate).sort().slice(-MAX_SEASON_DAYS).map(function (k) { return byDate[k] })
+  return { past: past, et0Ahead: ahead, fetchedAt: now }
+}
+
+// Degree-days above 10 °C with an upper limit of 31 °C (simple average).
+function degreeDays(tmin, tmax) {
+  return Math.max(0, (Math.min(tmax, 31) + Math.max(tmin, 10)) / 2 - 10)
+}
+
+// Codling moth stages by degree-days since 1 January, without a trap: first
+// flight about 100, each generation's egg hatch about 350, 960 and 1570.
+var CODLING_STAGES = [
+  { sum: 100, stage: "flight", level: 1 },
+  { sum: 350, stage: "hatch1", level: 2 },
+  { sum: 960, stage: "hatch2", level: 2 },
+  { sum: 1570, stage: "hatch3", level: 2 }
+]
+
+function coversYear(season, today) {
+  var first = season.past.length ? season.past[0].date : ""
+  return first !== "" && first <= today.slice(0, 4) + "-03-01" && first.slice(0, 4) === today.slice(0, 4)
+}
+
+function degreeDaysBefore(season, date) {
+  var yearStart = date.slice(0, 4) + "-01-01", sum = 0
+  season.past.forEach(function (d) { if (d.date >= yearStart && d.date < date) sum += degreeDays(d.tempMin, d.tempMax) })
+  return sum
+}
+
+// Rain counts only from 2 mm a day.
+var EFFECTIVE_RAIN = 2
+
+// Rain that counts minus evapotranspiration over the past `days` days, mm.
+function waterBalance(season, before, days) {
+  var n = days || 7
+  var recent = season.past.filter(function (d) { return d.date < before }).slice(-n)
+  if (recent.length < n || recent.some(function (d) { return d.et0 === null })) return null
+  var sum = 0
+  recent.forEach(function (d) { sum += (d.rain >= EFFECTIVE_RAIN ? d.rain : 0) - d.et0 })
+  return Math.round(sum * 10) / 10
+}
+
+// Where codling moth stands: phase (before April, season, after September),
+// the sum, the generations hatched, the next stage and about how many days.
+function codlingStatus(season, today, ahead) {
+  if (!coversYear(season, today)) return null
+  var sum = degreeDaysBefore(season, today)
+  var month = Number(today.slice(5, 7))
+  var phase = month < 4 ? "before" : month > 9 ? "after" : "season"
+  var generations = CODLING_STAGES.filter(function (s) { return s.stage !== "flight" && sum >= s.sum }).length
+  var next = null
+  for (var i = 0; i < CODLING_STAGES.length && !next; i++) if (sum < CODLING_STAGES[i].sum) next = CODLING_STAGES[i]
+  var inDays = null
+  if (next && phase === "season") {
+    var running = sum
+    for (var j = 0; j < (ahead || []).length && inDays === null; j++) {
+      running += degreeDays(ahead[j].tempMin, ahead[j].tempMax)
+      if (running >= next.sum) inDays = j
+    }
+    if (inDays === null) {
+      var week = season.past.filter(function (d) { return d.date < today }).slice(-7), pace = 0
+      week.forEach(function (d) { pace += degreeDays(d.tempMin, d.tempMax) })
+      pace = pace / Math.max(1, week.length)
+      if (pace >= 0.5) inDays = (ahead || []).length + Math.ceil((next.sum - running) / pace)
+    }
+  }
+  return { phase: phase, sum: Math.round(sum), generations: generations, next: next ? { stage: next.stage, sum: next.sum } : null, inDays: inDays }
+}
+
+function seasonSummary(season, today, ahead) {
+  return { since: season.past.length ? season.past[0].date : null, codling: codlingStatus(season, today, ahead), waterBalance: waterBalance(season, today) }
+}
+
+// Whether a point grows something the season is needed for.
+function needsSeason(crops) {
+  var kinds = kindsFor(crops)
+  return kinds.indexOf("codling") !== -1 || kinds.indexOf("irrigation") !== -1
+}
+
+// The point whose season is due first, or null: never fetched, or older
+// than SEASON_EVERY, or a failure's retry time passed.
+function dueSeason(points, seasons, retry, now) {
+  for (var i = 0; i < points.length; i++) {
+    if (!needsSeason(points[i].crops)) continue
+    var id = points[i].id, s = seasons[id], r = retry[id] || 0
+    if (r > now) continue
+    if (!s || now - s.fetchedAt >= SEASON_EVERY) return points[i]
+  }
+  return null
 }
 
 // ---------------------------------------------------------------- notifications
