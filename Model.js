@@ -21,13 +21,18 @@ var MAX_STATE_BYTES = 64 * 1024
 var MAX_NOTIFY_BATCH = 3
 var MARKER = "\n@@DEW@@"
 
-var KINDS = ["blight", "downy", "rain", "storm", "frost", "heat"]
-var CROPS = ["potato", "tomato", "grape", "orchard", "vegetables", "field"]
+var KINDS = ["blight", "downy", "rain", "storm", "frost", "heat", "bees"]
+var CROPS = ["potato", "tomato", "grape", "orchard", "vegetables", "field", "apiary"]
 // Crops a kind matters for; a kind not listed matters to everyone.
-var KIND_CROPS = { blight: ["potato", "tomato"], downy: ["grape"] }
+var KIND_CROPS = { blight: ["potato", "tomato"], downy: ["grape"], bees: ["apiary"] }
+// Kinds that tell of a chance, not a danger: they are not warnings, do not
+// light the drop and are kept apart from the warnings (weather.news).
+var GOOD_NEWS = ["bees"]
 // From which level a kind is worth a notification: disease watches matter
-// (spraying takes planning), a little rain does not. As in Dew.
-var NOTIFY_FROM = { blight: 1, downy: 1, rain: 2, storm: 2, frost: 2, heat: 2 }
+// (spraying takes planning), a little rain does not. As in Dew. Spraying
+// windows are shown on the card but not notified: here there is no
+// per-kind choice, and one a day for every point would be too many.
+var NOTIFY_FROM = { blight: 1, downy: 1, rain: 2, storm: 2, frost: 2, heat: 2, bees: 1 }
 
 var LANGUAGE_CHOICES = [
   { setting: "System", code: "", name: "" },
@@ -62,6 +67,8 @@ var GLYPH = {
   fire: 0xF0238,
   sprout: 0xF0E66,
   grapes: 0xF1044,
+  bee: 0xF0FA1,        // md-bee
+  spray: 0xF0665,      // md-spray
   marker: 0xF034E,
   markerPlus: 0xF0651,
   bell: 0xF009A,
@@ -91,7 +98,7 @@ function symbolGlyph(symbol) {
   return glyph(GLYPH.thermometer)
 }
 
-var KIND_GLYPH = { blight: GLYPH.sprout, downy: GLYPH.grapes, rain: GLYPH.pouring, storm: GLYPH.lightning, frost: GLYPH.snowflake, heat: GLYPH.fire }
+var KIND_GLYPH = { blight: GLYPH.sprout, downy: GLYPH.grapes, rain: GLYPH.pouring, storm: GLYPH.lightning, frost: GLYPH.snowflake, heat: GLYPH.fire, bees: GLYPH.bee }
 function kindGlyph(kind) { return glyph(KIND_GLYPH[kind] || GLYPH.thermometer) }
 
 // ---------------------------------------------------------------- time
@@ -199,7 +206,12 @@ function parseMetNo(raw) {
 
 // The steps summed up by Sofia day. A six-hour step counts for its six hours;
 // such days are marked not hourly and the rules treat them as less certain.
-function summarize(steps) {
+// `place` ({ lat, lon }) says when the sun is up, for the bees.
+function summarize(steps, place) {
+  var hourList = hoursOf(steps, place)
+  var bees = beeFlight(hourList)
+  var sprayAny = sprayWindows(hourList, false)
+  var sprayBees = sprayWindows(hourList, true)
   var order = [], byDay = {}
   for (var i = 0; i < steps.length; i++) {
     var date = localDate(steps[i].time)
@@ -235,9 +247,123 @@ function summarize(steps) {
       rain: round1(rain), rainMax: round1(rainMax),
       wetHours: wet, windMax: wmax, gustMax: gmax,
       thunder: thunder, fogHours: fog,
-      symbol: middle.symbol
+      symbol: middle.symbol,
+      beeHours: bees[date] ? bees[date].hours : 0,
+      beeExact: bees[date] ? bees[date].exact : false,
+      beeFrom: bees[date] ? bees[date].from : null,
+      beeTo: bees[date] ? bees[date].to : null,
+      sprayKnown: sprayAny.known[date] === true,
+      spray: sprayAny.best[date] || null,
+      sprayNoBees: sprayBees.best[date] || null
     }
   })
+}
+
+// ---------------------------------------------------------------- bees and spraying
+
+// The forecast hour by hour. In a six-hour step the temperature runs in a
+// line to the next step's; wind, humidity and the rain per hour stay the same.
+function hoursOf(steps, place) {
+  var lat = place ? num(place.lat) : null, lon = place ? num(place.lon) : null
+  var out = []
+  for (var i = 0; i < steps.length; i++) {
+    var step = steps[i], next = steps[i + 1]
+    var joined = next && next.time === step.time + step.hours * 3600000
+    for (var k = 0; k < step.hours; k++) {
+      var time = step.time + k * 3600000
+      out.push({
+        time: time, date: localDate(time), hour: localHour(time), exact: step.hours === 1,
+        sun: sunElevation(time + 1800000, lat, lon),
+        temp: joined ? step.temp + (next.temp - step.temp) * (k / step.hours) : step.temp,
+        rh: step.rh, wind: step.wind, gust: step.gust,
+        rain: step.rain / step.hours,
+        thunder: step.symbol.indexOf("thunder") !== -1 || (step.thunder || 0) >= 30
+      })
+    }
+  }
+  return out
+}
+
+// How high the sun stands, in degrees (the usual low-precision formulas).
+// Without a place, daylight is 8:00 to 18:00 Sofia time.
+function sunElevation(time, lat, lon) {
+  if (lat === null || lon === null || lat === undefined || lon === undefined) {
+    var h = localHour(time)
+    return h >= 8 && h < 18 ? 90 : -90
+  }
+  var rad = Math.PI / 180
+  var d = time / 86400000 - 10957.5
+  var g = (357.529 + 0.98560028 * d) * rad
+  var q = 280.459 + 0.98564736 * d
+  var L = (q + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * rad
+  var e = (23.439 - 0.00000036 * d) * rad
+  var ra = Math.atan2(Math.cos(e) * Math.sin(L), Math.cos(L))
+  var dec = Math.asin(Math.sin(e) * Math.sin(L))
+  var ha = (18.697374558 + 24.06570982441908 * d) * 15 * rad + lon * rad - ra
+  return Math.asin(Math.sin(lat * rad) * Math.sin(dec) + Math.cos(lat * rad) * Math.cos(dec) * Math.cos(ha)) / rad
+}
+
+// Honeybees fly in daylight from about 12 °C, in wind below about 7 m/s,
+// and not in rain or thunder. As in Dew.
+var BEE = { temp: 12, wind: 7, sun: 5 }
+
+function beesFly(h) {
+  return h.sun >= BEE.sun && h.temp >= BEE.temp && h.wind < BEE.wind && h.rain <= 0.1 && !h.thunder
+}
+
+// The daylight hours bees can fly, by day; a day is exact only if all its
+// daylight is in one-hour steps.
+function beeFlight(hourList) {
+  var out = {}
+  for (var i = 0; i < hourList.length; i++) {
+    var h = hourList[i]
+    if (h.sun < BEE.sun) continue
+    var d = out[h.date] || (out[h.date] = { hours: 0, exact: true, from: null, to: null })
+    if (!h.exact) d.exact = false
+    if (!beesFly(h)) continue
+    d.hours++
+    if (d.from === null) d.from = h.hour
+    d.to = h.hour + 1
+  }
+  return out
+}
+
+// Spraying: wind (at 10 m) of 1 to 4 m/s, 8 to 25 °C, humidity of 40 % or
+// more, no rain in the hour and under 0.2 mm in the four after it, between
+// 5:00 and 22:00. As in Dew.
+var SPRAY = { windMin: 1, windMax: 4, gustMax: 7, tempMin: 8, tempMax: 25, rhMin: 40, rainAfter: 0.2, after: 4, first: 5, last: 22 }
+
+function sprayable(hourList, i) {
+  var h = hourList[i]
+  if (!h.exact || h.hour < SPRAY.first || h.hour >= SPRAY.last) return false
+  if (h.wind < SPRAY.windMin || h.wind > SPRAY.windMax || (h.gust || 0) > SPRAY.gustMax) return false
+  if (h.temp < SPRAY.tempMin || h.temp > SPRAY.tempMax || h.rh < SPRAY.rhMin) return false
+  if (h.rain > 0 || h.thunder) return false
+  var after = hourList.slice(i + 1, i + 1 + SPRAY.after)
+  if (after.length < SPRAY.after) return false
+  var rain = 0
+  for (var j = 0; j < after.length; j++) { rain += after[j].rain; if (after[j].thunder) return false }
+  return rain < SPRAY.rainAfter
+}
+
+// The longest window for spraying in each day whose working hours are all
+// in one-hour steps (`known`), at least two hours long; with bees in mind,
+// only hours they are not flying.
+function sprayWindows(hourList, mindBees) {
+  var known = {}, best = {}, current = null, currentDate = ""
+  for (var i = 0; i < hourList.length; i++) {
+    var h = hourList[i]
+    var working = h.hour >= SPRAY.first && h.hour < SPRAY.last
+    if (working) known[h.date] = known[h.date] !== false && h.exact
+    var ok = sprayable(hourList, i) && (!mindBees || !beesFly(h))
+    if (ok && current && currentDate === h.date && current.to === h.hour) { current.to++; current.hours++ }
+    else if (ok) { current = { from: h.hour, to: h.hour + 1, hours: 1 }; currentDate = h.date }
+    else current = null
+    if (current && current.hours >= 2 && (!best[currentDate] || best[currentDate].hours < current.hours))
+      best[currentDate] = { from: current.from, to: current.to, hours: current.hours }
+  }
+  Object.keys(best).forEach(function (date) { if (known[date] !== true) delete best[date] })
+  return { known: known, best: best }
 }
 
 // ---------------------------------------------------------------- warnings
@@ -297,6 +423,19 @@ var RULES = {
       var level = day.tempMax >= 35 ? 2 : day.tempMax >= 32 ? 1 : 0
       return level ? { kind: "heat", level: level, facts: { tempMax: day.tempMax } } : null
     })
+  },
+  // A day bees fly again after at least two whole days they could not.
+  bees: function (days) {
+    var out = [], still = 0
+    for (var i = 0; i < days.length; i++) {
+      var day = days[i]
+      var flies = day.beeExact ? day.beeHours >= 2 : day.beeHours >= 3
+      if (flies && still >= 2) out.push({ kind: "bees", date: day.date, level: 1,
+        facts: { hours: day.beeHours, exact: day.beeExact ? 1 : 0, from: day.beeFrom || 0, to: day.beeTo || 0, still: still } })
+      if (flies) still = 0
+      else if (day.hoursCovered >= FULL_DAY) still++
+    }
+    return out
   }
 }
 
@@ -345,16 +484,19 @@ function headlines(alerts, days, count) {
     .sort(function (a, b) { return b.level - a.level || KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) })
 }
 
+function isGoodNews(alert) { return GOOD_NEWS.indexOf(alert.kind) !== -1 }
+
 // A fetched forecast, ready for the card: days from today on, the warnings,
-// the hours ahead, and the weather now.
-function buildWeather(steps, crops, now, nextAt) {
+// the good news (bees), the hours ahead, and the weather now.
+function buildWeather(steps, crops, now, nextAt, place) {
   var today = localDate(now)
-  var days = summarize(steps).filter(function (d) { return d.date >= today })
+  var days = summarize(steps, place).filter(function (d) { return d.date >= today })
   var current = steps[0]
   for (var i = 0; i < steps.length; i++) if (steps[i].time <= now) current = steps[i]
   var hours = steps.filter(function (s) { return s.hours === 1 && s.time >= now - 3600000 }).slice(0, 24)
     .map(function (s) { return { time: s.time, hour: localHour(s.time), temp: s.temp, rain: s.rain, symbol: s.symbol } })
-  var alerts = evaluate(days, crops).filter(function (a) { return a.date >= today })
+  var all = evaluate(days, crops).filter(function (a) { return a.date >= today })
+  var alerts = all.filter(function (a) { return !isGoodNews(a) })
   return {
     fetchedAt: now,
     nextAt: nextAt,
@@ -363,6 +505,7 @@ function buildWeather(steps, crops, now, nextAt) {
     days: days.slice(0, 9),
     hours: hours,
     alerts: alerts,
+    news: all.filter(isGoodNews),
     top: topLevel(alerts, days, NOTIFY_DAYS)
   }
 }
@@ -377,7 +520,7 @@ function dueAlerts(pointId, weather, sent) {
   if (!weather || !weather.days.length) return []
   var last = weather.days[Math.min(weather.days.length, NOTIFY_DAYS) - 1].date
   var record = obj(sent)
-  return weather.alerts.filter(function (a) {
+  return weather.alerts.concat(weather.news || []).filter(function (a) {
     return a.date <= last && a.level >= NOTIFY_FROM[a.kind] && !((record[sentKey(pointId, a)] || 0) >= a.level)
   })
 }

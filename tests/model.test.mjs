@@ -258,4 +258,64 @@ check("both catalogs carry the same keys and placeholders", () => {
   for (const c of M.CROPS) assert.ok(en["crop." + c] && bg["crop." + c])
 })
 
+// hour by hour from 00:00 Sofia summer time on the date, in Plovdiv
+const PLOVDIV = { lat: 42.15, lon: 24.75 }
+const hourly = (date, temp, over) => Array.from({ length: 24 }, (_, h) => Object.assign({
+  time: Date.parse(date + "T00:00:00+03:00") + h * 3600000, hours: 1,
+  temp: temp(h), rh: 60, wind: 2, gust: null, fog: null, rain: 0, rainMax: null, thunder: null, symbol: "cloudy"
+}, over ? over(h) : {}))
+
+check("the sun is up by day and down by night", () => {
+  assert.ok(M.sunElevation(Date.parse("2026-06-21T10:00:00Z"), 42.15, 24.75) > 65)
+  assert.ok(M.sunElevation(Date.parse("2026-06-21T22:00:00Z"), 42.15, 24.75) < -15)
+  const winterNoon = M.sunElevation(Date.parse("2026-12-21T10:00:00Z"), 42.15, 24.75)
+  assert.ok(winterNoon > 20 && winterNoon < 26)
+})
+
+check("bees fly in warm daylight, and news comes after two days at home", () => {
+  const cold = d => hourly(d, () => 8)
+  const mild = d => hourly(d, h => (h >= 10 && h < 16 ? 15 : 9))
+  const days = M.summarize([].concat(cold("2026-06-08"), cold("2026-06-09"), mild("2026-06-10"), mild("2026-06-11")), PLOVDIV)
+  assert.equal(days[2].beeHours, 6)
+  assert.deepEqual([days[2].beeFrom, days[2].beeTo, days[2].beeExact], [10, 16, true])
+  const news = M.evaluate(days, ["apiary"]).filter(a => a.kind === "bees")
+  assert.deepEqual(plainCopy(news.map(a => a.date)), ["2026-06-10"])
+  assert.equal(news[0].facts.still, 2)
+  assert.ok(!M.kindsFor(["potato"]).includes("bees"))
+  // wind or rain keep them home
+  assert.equal(M.summarize(hourly("2026-06-10", () => 20, () => ({ wind: 9 })), PLOVDIV)[0].beeHours, 0)
+  assert.equal(M.summarize(hourly("2026-06-10", () => 20, () => ({ rain: 1 })), PLOVDIV)[0].beeHours, 0)
+})
+
+check("bee news is good news: notified, but no warning and no light on the drop", () => {
+  const steps = [].concat(hourly("2026-06-08", () => 8), hourly("2026-06-09", () => 8), hourly("2026-06-10", h => (h >= 10 && h < 16 ? 15 : 9)))
+  const now = Date.parse("2026-06-08T00:30:00+03:00")
+  const w = M.buildWeather(steps, ["apiary"], now, now + 1800000, PLOVDIV)
+  assert.equal(w.alerts.some(a => a.kind === "bees"), false)
+  assert.equal(w.news.length, 1)
+  assert.equal(M.headlines(w.alerts, w.days, 3).some(a => a.kind === "bees"), false)
+  assert.deepEqual(plainCopy(M.dueAlerts("p1", w, {}).filter(a => a.kind === "bees").map(a => a.date)), ["2026-06-10"])
+  assert.ok(M.isGoodNews(w.news[0]))
+})
+
+check("spraying windows, by the weather and while bees stay home", () => {
+  // calm and dry; cool morning, bees fly from 10:00 to 16:00
+  const fine = d => hourly(d, h => (h >= 10 && h < 16 ? 18 : 10))
+  const days = M.summarize([].concat(fine("2026-06-10"), fine("2026-06-11")), PLOVDIV)
+  assert.deepEqual(plainCopy(days[0].spray), { from: 5, to: 22, hours: 17 })
+  assert.deepEqual(plainCopy(days[0].sprayNoBees), { from: 16, to: 22, hours: 6 })
+  assert.equal(days[0].sprayKnown, true)
+  // rain from noon: the last hour to start is 7:00
+  const wet = hourly("2026-06-10", () => 15, h => ({ rain: h >= 12 ? 1 : 0 }))
+  assert.deepEqual(plainCopy(M.summarize([].concat(wet, fine("2026-06-11")), PLOVDIV)[0].spray), { from: 5, to: 8, hours: 3 })
+  // too windy
+  assert.equal(M.summarize([].concat(hourly("2026-06-10", () => 15, () => ({ wind: 6 })), fine("2026-06-11")), PLOVDIV)[0].spray, null)
+})
+
+check("the real forecast gives windows only for days hour by hour", () => {
+  const days = M.summarize(M.parseMetNo(fixture), PLOVDIV)
+  assert.ok(days.some(d => d.sprayKnown))
+  assert.ok(days.filter(d => !d.sprayKnown).every(d => d.spray === null && d.sprayNoBees === null))
+})
+
 console.log(`\n${checks} checks passed`)

@@ -185,7 +185,7 @@ BarWidget {
     var steps = response.status === 200 ? Model.parseMetNo(response.body) : null
     var s = Object.assign({}, schedule)
     if (point && steps) {
-      var built = Model.buildWeather(steps, point.crops, now, Model.nextFetch(response.expires, now))
+      var built = Model.buildWeather(steps, point.crops, now, Model.nextFetch(response.expires, now), { lat: point.lat, lon: point.lon })
       var w = Object.assign({}, weather)
       w[id] = built
       weather = w
@@ -219,7 +219,9 @@ BarWidget {
       var a = due[j]
       Quickshell.execDetached(["omarchy-notification-send", "--app-name", strings.t("title"),
         "-g", Model.kindGlyph(a.kind), "-u", a.level === 2 ? "critical" : "normal",
-        strings.t("notify.title").arg(point.name).arg(strings.t("kind." + a.kind)).arg(strings.t("level." + a.level)),
+        Model.isGoodNews(a)
+          ? strings.t("notify.news.title").arg(point.name).arg(strings.t("kind." + a.kind))
+          : strings.t("notify.title").arg(point.name).arg(strings.t("kind." + a.kind)).arg(strings.t("level." + a.level)),
         strings.t("notify.body").arg(dayName(a.date)).arg(alertText(a))])
     }
     if (plan.more > 0) {
@@ -257,6 +259,9 @@ BarWidget {
     case "storm": return strings.t(f.thunder ? "alert.storm.thunder" : "alert.storm.gust").arg(number(f.gust))
     case "frost": return strings.t("alert.frost").arg(number(f.tempMin))
     case "heat": return strings.t("alert.heat").arg(number(f.tempMax))
+    case "bees": return f.exact
+      ? strings.t("alert.bees.exact").arg(number(f.still)).arg(number(f.hours)).arg(number(f.from)).arg(number(f.to))
+      : strings.t("alert.bees.rough").arg(number(f.still))
     }
     return ""
   }
@@ -822,6 +827,78 @@ BarWidget {
                 }
               }
             }
+          }
+
+          // bee flight, for a point with an apiary
+          Column {
+            visible: root.selectedWeather !== null && root.selected !== null && root.selected.crops.indexOf("apiary") !== -1
+            width: parent.width
+            spacing: Style.space(2)
+            PanelSectionHeader { text: strings.t("section.bees"); foreground: root.textColor }
+            Repeater {
+              model: root.selectedWeather ? root.selectedWeather.days.slice(0, 5) : []
+              Row {
+                id: beeRow
+                required property var modelData
+                readonly property bool flies: modelData.beeExact ? modelData.beeHours >= 2 : modelData.beeHours >= 3
+                width: parent.width
+                spacing: Style.spacing.md
+                Text { width: Style.space(70); textFormat: Text.PlainText; text: root.shortDay(beeRow.modelData.date); color: root.textColor; font.family: Style.font.family; font.pixelSize: Style.font.body }
+                Text { width: Style.space(28); textFormat: Text.PlainText; text: Model.glyph(Model.GLYPH.bee); color: beeRow.flies ? Commons.Color.accent : root.mutedColor; font.family: Style.font.family; font.pixelSize: Style.font.title }
+                Text {
+                  textFormat: Text.PlainText
+                  text: beeRow.modelData.beeExact
+                    ? (beeRow.modelData.beeHours > 0
+                      ? strings.t("bees.hours").arg(root.number(beeRow.modelData.beeHours)).arg(root.number(beeRow.modelData.beeFrom)).arg(root.number(beeRow.modelData.beeTo))
+                      : strings.t("bees.none"))
+                    : strings.t(beeRow.flies ? "bees.likely" : "bees.likely_not")
+                  color: beeRow.flies ? root.textColor : root.mutedColor
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  font.bold: beeRow.flies
+                }
+              }
+            }
+            Line { text: strings.t("bees.hint"); color: root.mutedColor; font.pixelSize: Style.font.caption }
+          }
+
+          // spraying windows, for the days forecast hour by hour
+          Column {
+            id: sprayColumn
+            readonly property var known: root.selectedWeather ? root.selectedWeather.days.filter(function (d) { return d.sprayKnown }) : []
+            visible: known.length > 0
+            width: parent.width
+            spacing: Style.space(2)
+            PanelSectionHeader { text: strings.t("section.spray"); foreground: root.textColor }
+            Repeater {
+              model: sprayColumn.known
+              Row {
+                id: sprayRow
+                required property var modelData
+                width: parent.width
+                spacing: Style.spacing.md
+                Text { width: Style.space(70); textFormat: Text.PlainText; text: root.shortDay(sprayRow.modelData.date); color: root.textColor; font.family: Style.font.family; font.pixelSize: Style.font.body }
+                Text { width: Style.space(28); textFormat: Text.PlainText; text: Model.glyph(Model.GLYPH.spray); color: sprayRow.modelData.spray ? Commons.Color.accent : root.mutedColor; font.family: Style.font.family; font.pixelSize: Style.font.title }
+                Column {
+                  width: parent.width - Style.space(110)
+                  Line {
+                    text: strings.t("spray.any").arg(sprayRow.modelData.spray
+                      ? strings.t("spray.window").arg(root.number(sprayRow.modelData.spray.from)).arg(root.number(sprayRow.modelData.spray.to))
+                      : strings.t("spray.none"))
+                    color: sprayRow.modelData.spray ? root.textColor : root.mutedColor
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                  Line {
+                    text: strings.t("spray.no_bees").arg(sprayRow.modelData.sprayNoBees
+                      ? strings.t("spray.window").arg(root.number(sprayRow.modelData.sprayNoBees.from)).arg(root.number(sprayRow.modelData.sprayNoBees.to))
+                      : strings.t("spray.none"))
+                    color: sprayRow.modelData.sprayNoBees ? root.textColor : root.mutedColor
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
+              }
+            }
+            Line { text: strings.t("spray.hint"); color: root.mutedColor; font.pixelSize: Style.font.caption }
           }
 
           // next hours

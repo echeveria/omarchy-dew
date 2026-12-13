@@ -19,7 +19,12 @@ An Omarchy shell plugin (`stoyan.dew`). It puts a drop in the bar that opens a m
 
 ## Staying in step with Dew
 
-The rules in `Model.js` (`RULES`, `summarize`, `NOTIFY_FROM`, `NOTIFY_DAYS`) are a port of `dew/core/src/alerts.ts` and `forecast.ts`, and of `NOTIFY_FROM` in `dew/server/src/weather.ts`. The alert sentences come from `dew/core/src/i18n.ts`. When Dew changes a rule, change it here too.
+The rules in `Model.js` (`RULES`, `summarize`, `hoursOf`, `beeFlight`, `sprayWindows`, `BEE`, `SPRAY`, `NOTIFY_FROM`, `NOTIFY_DAYS`) are a port of `dew/core/src/alerts.ts` and `forecast.ts`, and of `NOTIFY_FROM` in `dew/server/src/weather.ts`.
+
+Where the plugin differs from Dew on purpose:
+- Bee news (`GOOD_NEWS`) is kept in `weather.news`, apart from `weather.alerts`, so it never lights the drop or shows among the warnings.
+- Spraying windows are day fields shown on the card, not alerts, and are not notified: there is no per-kind choice here, and Dew notifies them only to those who opt in.
+- `summarize` takes the point as `place` for the sun; MET Norway's own coordinates are not read. The alert sentences come from `dew/core/src/i18n.ts`. When Dew changes a rule, change it here too.
 
 Parity was checked by running both on the fixture: the days and the alerts were identical. To re-check, import Dew's TS from node 24 (it strips types) next to `vm`-loaded `Model.js`, and compare `summarize` and `evaluate`.
 

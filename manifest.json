@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "stoyan.dew",
   "name": "Dew",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Stoyan",
   "license": "AGPL-3.0-or-later",
-  "description": "Not a weather forecast: a guide for farmers and gardeners that flags weather changes that may matter for crops at points you pick on a map. Above all potato late blight and grape downy mildew, plus heavy rain, storms, frost and heat, with desktop notifications. In English and Bulgarian.",
+  "description": "Not a weather forecast: a guide for farmers and gardeners that flags weather changes that may matter for crops at points you pick on a map. Above all potato late blight and grape downy mildew, plus heavy rain, storms, frost and heat, windows for spraying and bee flight for an apiary, with desktop notifications. In English and Bulgarian.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Dew",
-    "description": "A farming and gardening guide: blight and downy mildew alerts, rain, storms, frost and heat for your points, with notifications.",
+    "description": "A farming and gardening guide: blight and downy mildew alerts, rain, storms, frost and heat, spraying windows and bee flight for your points, with notifications.",
     "category": "Info",
     "allowMultiple": false,
     "defaultSection": "right",

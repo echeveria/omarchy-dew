@@ -5,7 +5,9 @@ drop of dew in the Omarchy bar that points out changes in the weather that may
 matter for your crops at the places you pick on a map. Above all it watches
 for **potato late blight** and **grape downy mildew**, the two diseases that
 come with warm, wet spells, and it also flags heavy rain, storms, frost and
-heat. When something new comes up in the next three days, it sends a desktop
+heat. It also shows the windows for spraying, by the weather alone and while
+bees stay home, and for an apiary how many hours the bees will fly. When
+something new comes up in the next three days, it sends a desktop
 notification. It speaks English and Bulgarian.
 
 The alerts say when conditions are favourable for trouble, not that it will
@@ -34,11 +36,14 @@ omarchy bar put stoyan.dew --section right
 - **Click the map** to add a point there. Give it a name, pick its crops and save.
   - Potatoes and tomatoes add blight warnings.
   - A vineyard adds downy mildew.
-  - Rain, storm, frost and heat apply to every point.
+  - An apiary adds bee flight.
+  - Rain, storm, frost and heat apply to every point, and so do the spraying windows.
 - **Drag** the map to move it. **Scroll** or use the buttons to zoom.
 - **Click a pin or a row** to see the point:
   - the weather now;
   - the warnings for the next three days, explained in words;
+  - for an apiary, the hours bees will fly over the next five days;
+  - the spraying windows for the days forecast hour by hour;
   - the next hours;
   - nine days ahead.
 - **Notifications.** The bell turns them off for one point. "Remove" asks for a second click before it deletes the point.
@@ -55,6 +60,16 @@ omarchy bar put stoyan.dew --section right
 | Storm | Thunder, or gusts of 15 m/s or more, is a watch. Thunder with rain, or gusts of 20 m/s or more, is a warning. | warning |
 | Frost | A minimum of 2 °C or less is a watch; 0 °C or less is a warning. | warning |
 | Heat | A maximum of 32 °C or more is a watch; 35 °C or more is a warning. | warning |
+| Bees fly again (apiary) | A day bees will fly after at least two whole days they could not. Not a warning: it does not light the drop. | always |
+
+### Bees and spraying
+
+These are chances, not dangers, so they never light the drop.
+
+- **Bee flight.** An hour counts when the sun is at least 5° up, it is 12 °C or more, the wind is under 7 m/s and there is no rain or thunder. For days forecast hour by hour the card gives the hours and when; further on it says only whether they probably fly.
+- **Spraying window.** The longest stretch of at least two hours between 5:00 and 22:00 with wind of 1 to 4 m/s, 8 to 25 °C, humidity of 40 % or more, no rain in the hour and under 0.2 mm in the four after it. Shown only for days forecast hour by hour, usually the first two or three.
+- **Without bees.** The same window, in hours bees are not flying: for products harmful to them.
+- Spraying windows are shown on the card but not notified. Every threshold is a guide; the product's label comes first.
 
 Each warning is notified once, and again only if it grows from a watch into a
 warning. Only the next three days are notified, because those are the days the
